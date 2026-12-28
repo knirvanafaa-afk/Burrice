@@ -159,6 +159,7 @@ function normalizar(t) {
 }
 const ultimaPalavra = t => normalizar(t.trim().split(/\s+/).pop());
 
+const limpo = t => t.replace(/[?!.,\s]+$/, ""); // tira pontuação final
 let ultima = null; // última fala do Ômega7 que espera resposta
 
 function falar(texto, classe = "ba") {
@@ -187,6 +188,25 @@ async function processar(texto) {
   const u = ultima;
   ultima = null;
   const n = normalizar(texto);
+
+  if (u?.poda) {
+    if (n !== "sim") return falar("Poda cancelada.");
+    checar(await db.rpc("podar"));
+    return falar("Poda concluída.");
+  }
+  if (texto.trim().toLowerCase() === "executar_poda_anual") {
+    falar("Confirma a poda? Responda sim ou não.");
+    ultima = { poda: true };
+    return;
+  }
+
+  if (u?.igual) {
+    if (n === "sim" || n === "nao") {
+      checar(await db.rpc("marcar_igual", { p_a: u.igual[0], p_b: u.igual[1], p_sao: n === "sim" }));
+      return falar(sortear(VOCABULARIO.confirmacao));
+    }
+    return processar(texto); // mudou de assunto
+  }
 
   if (u?.confirma) {
     if (["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(n)) {
@@ -224,7 +244,8 @@ async function gancho(texto) {
     .filter(t => normalizar(t) !== eu && ultimaPalavra(t) === fim);
   if (!alvos.length) return false;
   const alvo = sortear(alvos);
-  perguntar(`${sortear(VOCABULARIO.gancho)} ${alvo}?`, alvo);
+  const abre = Math.random() < 0.5 ? "" : sortear(VOCABULARIO.gancho) + " ";
+  perguntar(`${abre}${limpo(alvo)}?`, alvo);
   return true;
 }
 
@@ -247,6 +268,56 @@ function responder(c) {
   return perguntaExtra();
 }
 
+// Junta o que o usuário confirmou ser a mesma coisa
+function agrupar(iguais) {
+  const pai = {};
+  const chave = t => pai[t] ? chave(pai[t]) : t;
+  for (const { a, b, sao } of iguais)
+    if (sao && chave(a) !== chave(b)) pai[chave(a)] = chave(b);
+  return chave;
+}
+
+// Textos que só diferem em "é", "um", "a"... e ainda não foram perguntados
+function parecidos(conceitos, iguais) {
+  const vistos = new Set(iguais.map(i => [i.a, i.b].sort().join("|")));
+  const grupos = {};
+  for (const t of conceitos.flatMap(c => [c.termo, ...c.respostas.map(r => r.texto)])) {
+    const nucleo = normalizar(t.split(/\s+/)
+      .filter(p => !/^(é|e|um|uma|o|a|os|as)[.,!?]*$/i.test(p)).join(" "));
+    if (!nucleo) continue;
+    const g = grupos[nucleo] ||= new Map();
+    const n = normalizar(t);
+    for (const [m, outro] of g)
+      if (m !== n && !vistos.has([m, n].sort().join("|"))) return [outro, t];
+    g.set(n, t);
+  }
+  return null;
+}
+
+// Silogismo (A é B, B é C) e vizinhança (A e B têm resposta em comum)
+function ligar(origem, conceitos, teia, chave) {
+  const saida = [];
+  for (const c of new Set(origem.map(p => p.c))) {
+    const meus = c.respostas.map(r => chave(r.texto_normalizado));
+    const vizinhos = [];
+    for (const x of conceitos) {
+      if (x.id === c.id) continue;
+      const t = teia.find(t => t.conceito_a === c.id && t.conceito_b === x.id);
+      const comum = x.respostas.some(r => meus.includes(chave(r.texto_normalizado)));
+      let peso = t ? Number(t.quantidade) : comum ? 1 : 0;
+      if (meus.includes(chave(x.termo_normalizado))) peso++; // silogismo
+      if (peso) vizinhos.push({ x, peso });
+    }
+    for (const { x, peso } of vizinhos)
+      for (const r of x.respostas) {
+        const f = r.texto_normalizado;
+        if (!meus.includes(chave(f)) && chave(f) !== chave(c.termo_normalizado) && !["sim", "nao"].includes(f))
+          saida.push({ a: c.termo, fim: r.texto, peso });
+      }
+  }
+  return saida;
+}
+
 // 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
 async function perguntaExtra() {
   const s = Math.random();
@@ -263,24 +334,30 @@ async function perguntaExtra() {
   const { c, r } = sortear(lista);
 
   if (s < 0.70)
-    return perguntar(`${c.termo} ${r.texto}?`, c.termo, { confirma: r.texto });
+    return perguntar(`${limpo(c.termo)}, ${limpo(r.texto)}?`, c.termo, { confirma: r.texto });
   if (s < 0.85) {
     const alvo = sortear([c.termo, r.texto]);
-    return perguntar(`${sortear(VOCABULARIO.curiosidade)} ${alvo}?`, alvo);
+    return perguntar(`${sortear(VOCABULARIO.curiosidade)} “${limpo(alvo)}”?`, alvo);
   }
   if (s < 0.95) {
-    // A é B, e B é C: então A é C?
-    const ligacoes = lista.flatMap(({ c, r }) => {
-      const b = conceitos.find(x => x.termo_normalizado === r.texto_normalizado && x.id !== c.id);
-      return (b?.respostas || [])
-        .filter(x => x.texto_normalizado !== c.termo_normalizado)
-        .map(x => ({ a: c.termo, fim: x.texto }));
-    });
+    const teia = checar(await db.from("teia").select("*"));
+    const iguais = checar(await db.from("iguais").select("*"));
+    const duvida = parecidos(conceitos, iguais);
+    if (duvida && Math.random() < 0.5) {
+      falar(`“${limpo(duvida[0])}” e “${limpo(duvida[1])}” são a mesma coisa?`);
+      ultima = { igual: duvida.map(normalizar) };
+      return;
+    }
+    const chave = agrupar(iguais);
+    let ligacoes = ligar(lista, conceitos, teia, chave);
+    if (!ligacoes.length) ligacoes = ligar(pares, conceitos, teia, chave);
     if (!ligacoes.length) return;
-    const l = sortear(ligacoes);
-    return perguntar(`${l.a} ${l.fim}?`, l.a, { confirma: l.fim });
+    // quem tem mais pontos de vizinhança tem mais chance
+    let n = Math.random() * ligacoes.reduce((t, l) => t + l.peso, 0);
+    const l = ligacoes.find(x => (n -= x.peso) < 0) || ligacoes[0];
+    return perguntar(`${limpo(l.a)}, ${limpo(l.fim)}?`, l.a, { confirma: l.fim });
   }
-  perguntar(`O que é ${c.termo}?`, c.termo, { passivo: true });
+  perguntar(`O que é “${limpo(c.termo)}”?`, c.termo, { passivo: true });
 }
 
 let ocupado = false;
