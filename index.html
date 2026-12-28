@@ -194,6 +194,18 @@ async function processar(texto) {
     checar(await db.rpc("podar"));
     return falar("Poda concluída.");
   }
+  if (texto.trim().toLowerCase() === "testar_teia") {
+    const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+    const teia = checar(await db.from("teia").select("*"));
+    const iguais = checar(await db.from("iguais").select("*"));
+    const pares = conceitos.flatMap(c => c.respostas.map(r => ({ c, r })));
+    const ligacoes = ligar(pares, conceitos, teia, agrupar(iguais));
+    falar(`Teia: ${teia.length} ligações gravadas, ${ligacoes.length} perguntas possíveis.`);
+    if (!ligacoes.length) return;
+    const l = sortear(ligacoes);
+    return perguntar(`${limpo(l.a)}, ${limpo(l.fim)}?`, l.a, { confirma: l.fim });
+  }
+
   if (texto.trim().toLowerCase() === "executar_poda_anual") {
     falar("Confirma a poda? Responda sim ou não.");
     ultima = { poda: true };
