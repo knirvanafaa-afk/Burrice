@@ -387,7 +387,9 @@ function sortearTipo(lista) {
 function fazer(q) {
   if (!q) return;
   const frase = [q.s, q.v, q.p.toLowerCase()].filter(Boolean).join(" ");
-  perguntar(maiuscula(frase) + "?", q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p] });
+  const c = q.confianca;
+  const fim = c >= 0.8 ? "." : c >= 0.4 ? ", não é?" : "?";
+  perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p] });
 }
 
 async function carregar() {
@@ -398,6 +400,8 @@ async function carregar() {
   for (const x of [...q.ditas, ...q.deduzidas, ...q.aleatorias]) {
     const par = pontos.find(p => p.a === normalizar(x.s) && p.b === normalizar(x.p));
     x.peso = par ? Number(par.pontos) : 1;
+    const votos = par ? par.sims + par.naos : 0;
+    x.confianca = votos ? par.sims / votos : null; // sem votos: continua pergunta
   }
   return { conceitos, iguais, ...q };
 }
