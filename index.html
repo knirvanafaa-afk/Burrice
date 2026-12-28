@@ -14,7 +14,7 @@
             margin: 0; 
             display: flex; 
             flex-direction: column; 
-            height: 90vh; /* Ocupa a altura da tela */
+            height: 100dvh; /* Ocupa a altura da tela */
         }
         
         #chat { 
@@ -80,35 +80,10 @@
     </div>
 
     <script>
-
-// 🔧 CONFIGURAÇÃO SUPABASE
-
-// Configurações de Conexão
     const SUPABASE_URL = 'https://tibbxblpnnqpbhhrzevr.supabase.co';
     const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRpYmJ4Ymxwbm5xcGJoaHJ6ZXZyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYxMTU2NTgsImV4cCI6MjA5MTY5MTY1OH0.ziT_pvO7OYfQEXqfnQ7bXCWjTnNg6US1gMjZVNwkig4';
-    const _supabase = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-
-// 🧠 ESTADOS DO SISTEMA
-
-// ativa quando conceito não tem resposta 
-let modoAprender = false;
-
-// termoPendente → guarda o conceito aguardando definição
-let termoPendente = null;
-
-// conceitoAnteriorId → usado EXCLUSIVAMENTE para teia
-let conceitoAnteriorId = null;
-
-// ultimoConceito → contexto semântico (apoio futuro / estabilidade)
-let ultimoConceito = null;
-
-// jaPerguntou → garante: nunca 2 perguntas seguidas 
-
-//pergunta sempre depois da resposta
-let jaPerguntou = false;
-
-// --- BANCO DE 100 SINÔNIMOS (O VOCABULÁRIO COMPLETO DO ÔMEGA 7) ---
-    const VOCABULARIO = {
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const VOCABULARIO = {
         naoSabe: [
             "Essa é nova para mim, o que significa?", "Vish, meu banco de dados não tem isso. Me explica?", "Fiquei na curiosidade agora... o que é isso?", 
             "Ainda não cheguei nessa parte do aprendizado. Me ajuda?", "Interessante! Me conta mais sobre isso?", "Pode me explicar melhor o que você quis dizer?",
@@ -171,264 +146,156 @@ filosofica: [
      "Fui ludibriado quando disseram isso",
 ]
     };
+const sortear = l => l[Math.floor(Math.random() * l.length)];
 
-// 🎲 UTILIDADE DE SORTEIO
-
-function sortear(lista) {
-    return lista[Math.floor(Math.random() * lista.length)];
+// Mantém símbolos de conta: 2+2, 2-2 e 22 são diferentes
+function normalizar(t) {
+  const n = t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/(\d),(?=\d)/g, "$1.")
+    .replace(/(?<!\d)\.|\.(?!\d)/g, "")
+    .replace(/(?<=[a-z])-(?=[a-z])/g, "")
+    .replace(/[^\p{L}\p{N}+\-*\/=%^×÷<>.]/gu, "");
+  return n || t.trim();
 }
+const ultimaPalavra = t => normalizar(t.trim().split(/\s+/).pop());
 
+let ultima = null; // última fala do Ômega7 que espera resposta
 
-// 🧠 ÔMEGA 7 - CORE ENGINE (REGRAS DE OURO V5)
-
-// 1. NORMALIZAÇÃO ABSOLUTA (Regra 1 e 2)
-function normalizar(texto) {
-    return texto
-        .toString()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "") // Remove acentos
-        .toLowerCase()
-        .replace(/[^\w]/g, "") // Remove TUDO que não for letra/número (incluindo espaços)
-        .trim();
+function falar(texto, classe = "ba") {
+  const d = document.createElement("div");
+  d.className = "msg " + classe;
+  d.textContent = texto;
+  chat.appendChild(d);
+  chat.scrollTop = chat.scrollHeight;
 }
-
-// 2. EXTRAIR ÚLTIMA PALAVRA (Regra 7 - Gancho)
-function extrairUltimaPalavra(texto) {
-    const palavras = texto.trim().split(/\s+/);
-    return palavras.length > 0 ? normalizar(palavras[palavras.length - 1]) : null;
-}
-
-// 3. FLUXO PRINCIPAL
-async function processarEntrada(inputUsuario) {
-    ultimaPerguntaGerada = false; // Reseta o controle no início do ciclo
-
-    if (modoAprender) {
-        await gravarNovaResposta(termoPendente, inputUsuario);
-        return;
-    }
-
-    const termoNorm = normalizar(inputUsuario);
-    
-    // Busca Conceito
-    const { data: conceito, error } = await _supabase
-        .from('conceitos')
-        .select('*')
-        .eq('termo_normalizado', termoNorm)
-        .maybeSingle();
-
-    if (!conceito) {
-        // REGRA: SE NÃO EXISTE CONCEITO -> APRENDER
-        modoAprender = true;
-   
-   termoPendente = {
-    termo: inputUsuario,
-    termo_normalizado: termoNorm
-};
-        responder(sortear(VOCABULARIO.naoSabe));
-        return;
-    }
-
-    // REGRA: SE EXISTE CONCEITO -> DECIDIR FLUXO (80% Resposta / 10% Gancho / 10% Dúvida)
-    const r = Math.random();
-
-    if (r < 0.10) {
-        // 10% DUVIDA HUMANA
-        if (await dispararDuvidaHumana(conceito)) return;
-    } 
-    
-    if (r >= 0.10 && r < 0.20) {
-        // 10% GANCHO
-        if (await dispararGancho(inputUsuario)) return;
-    }
-
-    // 80% OU FALLBACK: RESPOSTA PADRÃO
-    await gerarRespostaPadrao(conceito);
-}
-
-// 4. GERADOR DE RESPOSTA (Regras 4 e 5)
-async function gerarRespostaPadrao(conceito) {
-    const { data: respostas } = await _supabase
-        .from('respostas')
-        .select('*')
-        .eq('conceito_id', conceito.id);
-
-    if (!respostas || respostas.length === 0) return;
-
-    // Ordenar por quantidade e pegar as dominantes
-    respostas.sort((a, b) => b.quantidade - a.quantidade);
-    const maxQtd = respostas[0].quantidade;
-    const dominantes = respostas.filter(res => res.quantidade === maxQtd);
-    
-    // Escolha Aleatória em caso de empate
-    const escolhida = sortear(dominantes);
-
-    let textoFinal = escolhida.texto;
-
-    // Lógica de Pensamento Filosófico (Regra 19)
-    if (escolhida.tipo_pensamento === 'filosofico') {
-        textoFinal += "?"; 
-        if (Math.random() < 0.4) {
-            textoFinal += " " + sortear(VOCABULARIO.filosofica);
-            ultimaPerguntaGerada = true; // Bloqueia perguntas sequenciais
-        }
-    }
-
-    responder(textoFinal);
-
-    // Soma quantidade no banco (Gatilho SQL cuidará da frequência)
-    await _supabase.from('respostas').update({ quantidade: escolhida.quantidade + 1 }).eq('id', escolhida.id);
-
-    // REGRA 8: Se não gerou pergunta filosófica, tenta pergunta pós-resposta
-    if (!ultimaPerguntaGerada) {
-        gerarPerguntaPosCiclo(conceito, escolhida);
-    }
-}
-
-// 5. PERGUNTAS PÓS-RESPOSTA (Regra 8 - 55/15/15/10/5)
-function gerarPerguntaPosCiclo(conceito, respostaObj) {
-    const r = Math.random();
-
-    if (r < 0.55) return; // 55% Não gera nada
-
-    let pergunta = "";
-    if (r < 0.70) { // 15% Confirmação
-        pergunta = `${conceito.termo} ${respostaObj.texto}?`;
-        responder(sortear(VOCABULARIO.confirmacao) + " " + pergunta);
-    } else if (r < 0.85) { // 15% Curiosidade
-        pergunta = `O que é ${Math.random() > 0.5 ? conceito.termo : respostaObj.texto}?`;
-        responder(sortear(VOCABULARIO.curiosidade) + " " + pergunta);
-    } else if (r < 0.95) { // 10% Silogismo (Teia)
-        // Implementação básica de chamada para teia (Silogismo)
-        responder("Isso me lembra outra coisa... será que tem ligação?"); 
-    } else { // 5% Aprendizado Passivo
-        responder(`Mas me diga, o que exatamente é ${conceito.termo}?`);
-    }
-    ultimaPerguntaGerada = true;
-}
-
-// 6. GRAVAÇÃO E APRENDIZADO
-async function gravarNovaResposta(termo, textoResposta) {
-   
- const termoNorm = typeof termo === "string"
-    ? normalizar(termo)
-    : termo.termo_normalizado;
-
-const termoTexto = typeof termo === "string"
-    ? termo
-    : termo.termo;
-
-const respNorm = normalizar(textoResposta);
-
-    // Garante que o conceito existe ou recupera o ID
-    let { data: conceito } = await _supabase.from('conceitos').select('*').eq('termo_normalizado', termoNorm).maybeSingle();
-    
-    if (!conceito) {
-        const { data: novoC } = await _supabase.from('conceitos')
-
-.insert([{ termo: termoTexto, termo_normalizado: termoNorm }])
-
-.select().single();
-        conceito = novoC;
-    }
-
-    // Busca se a resposta já existe para somar
-    const { data: existente } = await _supabase
-        .from('respostas')
-        .select('*')
-        .eq('conceito_id', conceito.id)
-        .eq('texto_normalizado', respNorm)
-        .maybeSingle();
-
-    if (existente) {
-        await _supabase.from('respostas').update({ quantidade: existente.quantidade + 1 }).eq('id', existente.id);
-    } else {
-        await _supabase.from('respostas').insert([{
-            conceito_id: conceito.id,
-            texto: textoResposta,
-            texto_normalizado: respNorm,
-            quantidade: 1
-        }]);
-    }
-
-    responder(sortear(VOCABULARIO.aprendeu));
-    modoAprender = false;
-    termoPendente = null;
-}
-
-// 7. AUXILIARES: GANCHO E DÚVIDA
-async function dispararGancho(input) {
-    const ultima = extrairUltimaPalavra(input);
-    if (!ultima) return false;
-
-    // Busca conceitos que terminam ou são essa palavra
-    const { data: ganchos } = await _supabase.from('conceitos').select('*').ilike('termo_normalizado', `%${ultima}`);
-    
-    if (ganchos && ganchos.length > 0) {
-        const alvo = sortear(ganchos);
-        responder(`${sortear(VOCABULARIO.gancho)} ${alvo.termo}?`);
-        ultimaPerguntaGerada = true;
-        return true;
-    }
-    return false;
-}
-
-async function dispararDuvidaHumana(conceito) {
-    responder(`${sortear(VOCABULARIO.duvidahumana)} ${conceito.termo}?`);
-    ultimaPerguntaGerada = true;
-    return true;
-}
-
-// Interface com o Chat (Ajuste conforme seu HTML)
-function responder(texto) {
-    setTimeout(() => {
-        addMsg(texto, "ba"); // Função addMsg deve existir no seu index.html
-    }, 500);
-}
-
-// =========================================================
-// ⌨️ CONTROLE DE ENVIO (CONECTANDO O BOTÃO)
-// =========================================================
-
-async function enviar() {
-    const input = document.getElementById("userInput");
-
-    const texto = input.value.trim();
-
-    if (texto !== "") {
-        // 1. Exibe a mensagem do usuário no chat
-        addMsg(texto, "user"); 
-        
-        // 2. Limpa o input
-        input.value = ""; 
-        
-        // 3. Processa a lógica (conforme a engine que você configurou)
-        await processarEntrada(texto); 
-    }
-}
-
-// Escuta o clique no botão
-const input = document.getElementById("userInput");
-const btn = document.getElementById("btnEnviar");
-
-btn.onclick = enviar;
-
-// Escuta a tecla Enter para facilitar o uso
-input.addEventListener("keypress", e => {
-    if (e.key === "Enter") enviar();
+function checar({ data, error }) { if (error) throw error; return data; }
+const args = (termo, texto) => ({
+  p_termo: termo, p_termo_n: normalizar(termo),
+  p_texto: texto, p_texto_n: normalizar(texto)
 });
+const gravar = async (termo, texto) => checar(await db.rpc("gravar_resposta", args(termo, texto)));
+const buscar = async termo => checar(await db.from("conceitos").select("*, respostas(*)")
+  .eq("termo_normalizado", normalizar(termo)).maybeSingle());
 
-// Função para garantir que as mensagens apareçam no chat
-function addMsg(texto, tipo) {
-    const chat = document.getElementById("chat");
-    const div = document.createElement("div");
-    div.className = `msg ${tipo}`;
-    div.innerText = texto;
-    chat.appendChild(div);
-    chat.scrollTop = chat.scrollHeight; // Rola automaticamente para o fim
+// pergunta = true: a resposta do usuário só ensina, não abre outro assunto
+function perguntar(frase, termo, extra = {}) {
+  falar(frase);
+  ultima = { termo, pergunta: true, ...extra };
 }
 
-</script>
+async function processar(texto) {
+  const u = ultima;
+  ultima = null;
+  const n = normalizar(texto);
 
+  if (u?.confirma) {
+    if (["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(n)) {
+      await gravar(u.termo, u.confirma);
+      falar(sortear(VOCABULARIO.confirmacao));
+      return;
+    }
+    if (["nao", "errado", "falso", "mentira"].includes(n)) {
+      falar(sortear(VOCABULARIO.confirmacao));
+      return;
+    }
+  }
+  if (u?.passivo) checar(await db.rpc("aprender_passivo", args(u.termo, texto)));
+  else if (u) await gravar(u.termo, texto);
+
+  if (u?.pergunta) {
+    falar(sortear(VOCABULARIO.aprendeu));
+    return perguntaExtra();
+  }
+
+  const c = await buscar(texto);
+  if (!c?.respostas.length) return perguntar(sortear(VOCABULARIO.naoSabe) + ` (${texto})`, texto);
+
+  const s = Math.random();
+  if (s < 0.10) return perguntar(`${sortear(VOCABULARIO.duvidaHumana)} (${c.termo})`, c.termo);
+  if (s < 0.20 && await gancho(texto)) return;
+  responder(c);
+}
+
+async function gancho(texto) {
+  if (texto.trim().split(/\s+/).length < 2) return false;
+  const fim = ultimaPalavra(texto), eu = normalizar(texto);
+  const todos = checar(await db.from("conceitos").select("termo, respostas(texto)"));
+  const alvos = todos.flatMap(c => [c.termo, ...c.respostas.map(r => r.texto)])
+    .filter(t => normalizar(t) !== eu && ultimaPalavra(t) === fim);
+  if (!alvos.length) return false;
+  const alvo = sortear(alvos);
+  perguntar(`${sortear(VOCABULARIO.gancho)} ${alvo}?`, alvo);
+  return true;
+}
+
+// Matemático: só a dominante. Senão, sorteio proporcional à frequência
+function escolher(lista) {
+  const ordem = [...lista].sort((a, b) => b.quantidade - a.quantidade);
+  if (ordem[0].tipo_pensamento === "matematico") return ordem[0];
+  let s = Math.random() * ordem.reduce((t, r) => t + Number(r.quantidade), 0);
+  return ordem.find(r => (s -= r.quantidade) < 0) || ordem[0];
+}
+
+function responder(c) {
+  const r = escolher(c.respostas);
+  if (r.tipo_pensamento === "filosofico") {
+    if (Math.random() < 0.4)
+      return perguntar(`${r.texto}? ${sortear(VOCABULARIO.filosofica)}`, c.termo, { confirma: r.texto });
+    falar(r.texto + "?");
+  } else falar(r.texto);
+  ultima = { termo: r.texto };
+  return perguntaExtra();
+}
+
+// 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
+async function perguntaExtra() {
+  const s = Math.random();
+  if (s < 0.55) return;
+  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  const pares = conceitos.flatMap(c => c.respostas.map(r => ({ c, r })));
+  if (!pares.length) return;
+
+  // 60% filosófica, 35% humana, 5% matemática
+  const t = Math.random();
+  const tipo = t < 0.60 ? "filosofico" : t < 0.95 ? "humano" : "matematico";
+  let lista = pares.filter(p => p.r.tipo_pensamento === tipo);
+  if (!lista.length) lista = pares;
+  const { c, r } = sortear(lista);
+
+  if (s < 0.70)
+    return perguntar(`${c.termo} ${r.texto}?`, c.termo, { confirma: r.texto });
+  if (s < 0.85) {
+    const alvo = sortear([c.termo, r.texto]);
+    return perguntar(`${sortear(VOCABULARIO.curiosidade)} ${alvo}?`, alvo);
+  }
+  if (s < 0.95) {
+    // A é B, e B é C: então A é C?
+    const ligacoes = lista.flatMap(({ c, r }) => {
+      const b = conceitos.find(x => x.termo_normalizado === r.texto_normalizado && x.id !== c.id);
+      return (b?.respostas || [])
+        .filter(x => x.texto_normalizado !== c.termo_normalizado)
+        .map(x => ({ a: c.termo, fim: x.texto }));
+    });
+    if (!ligacoes.length) return;
+    const l = sortear(ligacoes);
+    return perguntar(`${l.a} ${l.fim}?`, l.a, { confirma: l.fim });
+  }
+  perguntar(`O que é ${c.termo}?`, c.termo, { passivo: true });
+}
+
+let ocupado = false;
+async function enviar() {
+  const texto = userInput.value.trim();
+  if (!texto || ocupado) return;
+  ocupado = true;
+  userInput.value = "";
+  falar(texto, "user");
+  try { await processar(texto); }
+  catch (e) { falar("Erro no banco de dados: " + e.message); }
+  ocupado = false;
+}
+btnEnviar.onclick = enviar;
+userInput.addEventListener("keydown", e => { if (e.key === "Enter") enviar(); });
+</script>
 </body>
 </html>
-
