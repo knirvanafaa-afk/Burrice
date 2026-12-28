@@ -216,14 +216,14 @@ async function processar(texto) {
   }
 
   if (u?.confirma) {
-    if (["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(n)) {
-      await gravar(u.termo, u.confirma);
-      if (u.nega) await parentesco(u.nega, true);
-      falar(sortear(VOCABULARIO.confirmacao));
-      return;
-    }
-    if (["nao", "errado", "falso", "mentira"].includes(n)) {
-      if (u.nega) await parentesco(u.nega, false);
+    const m = texto.trim().match(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*(.*)$/iu);
+    const primeira = m ? normalizar(m[1]) : n;
+    const sim = ["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(primeira);
+    if (sim || ["nao", "errado", "falso", "mentira"].includes(primeira)) {
+      if (sim) await gravar(u.termo, u.confirma);
+      if (u.nega) await parentesco(u.nega, sim);
+      const resto = m?.[2] || "";
+      if (/\p{L}|\p{N}/u.test(resto)) await gravar(u.termo, resto);
       falar(sortear(VOCABULARIO.confirmacao));
       return;
     }
@@ -313,7 +313,7 @@ function fatos(conceitos) {
   const novo = (s, v, p, tipo) => {
     s = enxuto(s); p = enxuto(p);
     if (!curto(s) || !curto(p) || ["sim", "nao"].includes(normalizar(p))) return;
-    if (/(^|\s)(não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
+    if (/(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
     lista.push({ s, v, p, tipo, ks: normalizar(s), kp: normalizar(p) });
   };
   const frase = (t, tipo) => {
