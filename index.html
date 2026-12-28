@@ -195,15 +195,10 @@ async function processar(texto) {
     return falar("Poda concluída.");
   }
   if (texto.trim().toLowerCase() === "testar_teia") {
-    const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
-    const teia = checar(await db.from("teia").select("*"));
-    const iguais = checar(await db.from("iguais").select("*"));
-    const pares = conceitos.flatMap(c => c.respostas.map(r => ({ c, r })));
-    const ligacoes = ligar(pares, conceitos, teia, agrupar(iguais));
-    falar(`Teia: ${teia.length} ligações gravadas, ${ligacoes.length} perguntas possíveis.`);
-    if (!ligacoes.length) return;
-    const l = sortear(ligacoes);
-    return perguntar(`${limpo(l.a)}, ${limpo(l.fim)}?`, l.a, { confirma: l.fim });
+    const { deduzidas } = await carregar();
+    falar(`${deduzidas.length} perguntas possíveis.`);
+    if (deduzidas.length) fazer(sortearTipo(deduzidas));
+    return;
   }
 
   if (texto.trim().toLowerCase() === "executar_poda_anual") {
@@ -223,10 +218,12 @@ async function processar(texto) {
   if (u?.confirma) {
     if (["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(n)) {
       await gravar(u.termo, u.confirma);
+      if (u.nega) await parentesco(u.nega, true);
       falar(sortear(VOCABULARIO.confirmacao));
       return;
     }
     if (["nao", "errado", "falso", "mentira"].includes(n)) {
+      if (u.nega) await parentesco(u.nega, false);
       falar(sortear(VOCABULARIO.confirmacao));
       return;
     }
@@ -306,69 +303,124 @@ function parecidos(conceitos, iguais) {
   return null;
 }
 
-// Silogismo (A é B, B é C) e vizinhança (A e B têm resposta em comum)
-function ligar(origem, conceitos, teia, chave) {
-  const saida = [];
-  for (const c of new Set(origem.map(p => p.c))) {
-    const meus = c.respostas.map(r => chave(r.texto_normalizado));
-    const vizinhos = [];
-    for (const x of conceitos) {
-      if (x.id === c.id) continue;
-      const t = teia.find(t => t.conceito_a === c.id && t.conceito_b === x.id);
-      const comum = x.respostas.some(r => meus.includes(chave(r.texto_normalizado)));
-      let peso = t ? Number(t.quantidade) : comum ? 1 : 0;
-      if (meus.includes(chave(x.termo_normalizado))) peso++; // silogismo
-      if (peso) vizinhos.push({ x, peso });
+// Entende frases curtas "A é B" (ou "A flutua", se A já for conhecido)
+const enxuto = t => limpo(t.trim()).replace(/^((é|e|um|uma|o|a)\s+)+/i, "");
+const curto = (t, n = 2) => t && t.split(/\s+/).length <= n;
+const maiuscula = t => t.charAt(0).toUpperCase() + t.slice(1);
+
+function fatos(conceitos) {
+  const lista = [], frases = [];
+  const novo = (s, v, p, tipo) => {
+    s = enxuto(s); p = enxuto(p);
+    if (!curto(s) || !curto(p) || ["sim", "nao"].includes(normalizar(p))) return;
+    if (/(^|\s)(não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
+    lista.push({ s, v, p, tipo, ks: normalizar(s), kp: normalizar(p) });
+  };
+  const frase = (t, tipo) => {
+    const m = limpo(t).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
+    if (m) novo(m[1], "é", m[3], tipo); else frases.push([limpo(t), tipo]);
+  };
+  for (const c of conceitos)
+    for (const r of c.respostas) {
+      const sim = ["sim", "nao"].includes(r.texto_normalizado);
+      frase(c.termo, r.tipo_pensamento);
+      if (sim) continue;
+      frase(r.texto, r.tipo_pensamento);
+      if (curto(enxuto(c.termo), 1)) novo(c.termo, "é", r.texto, r.tipo_pensamento);
     }
-    for (const { x, peso } of vizinhos)
-      for (const r of x.respostas) {
-        const f = r.texto_normalizado;
-        if (!meus.includes(chave(f)) && chave(f) !== chave(c.termo_normalizado) && !["sim", "nao"].includes(f))
-          saida.push({ a: c.termo, fim: r.texto, peso });
-      }
+  const conhecidos = new Set(lista.map(f => f.ks));
+  for (const [t, tipo] of frases) {
+    const [s, p, resto] = t.split(/\s+/);
+    if (p && !resto && conhecidos.has(normalizar(s))) novo(s, "", p, tipo);
   }
-  return saida;
+  return lista;
+}
+
+// Gera as perguntas: as já ditas (confirmar) e as deduzidas (testar)
+function perguntas(lista, iguais) {
+  const chave = agrupar(iguais);
+  const par = (a, b) => [a, b].sort().join("|");
+  const negados = new Set(iguais.filter(i => !i.sao).map(i => par(i.a, i.b)));
+  const sabe = new Set(lista.map(f => chave(f.ks) + ">" + chave(f.kp)));
+  const ditas = new Map(), deduzidas = new Map();
+  const por = (mapa, s, v, p, tipo) => {
+    const a = normalizar(s), b = normalizar(p);
+    if (chave(a) === chave(b) || negados.has(par("x:" + a, b))) return;
+    if (mapa === deduzidas && sabe.has(chave(a) + ">" + chave(b))) return;
+    mapa.set(a + ">" + b, { s, v, p, tipo });
+  };
+  for (const f of lista) por(ditas, f.s, f.v, f.p, f.tipo);
+  for (const x of lista)
+    for (const y of lista) {
+      if (chave(x.kp) === chave(y.ks)) por(deduzidas, x.s, y.v, y.p, y.tipo); // A=B, B=C: A=C?
+      if (x.ks === y.ks) {
+        if (x.v === "é" && y.v === "é") por(deduzidas, x.p, "é", y.p, y.tipo); // bebida é líquida?
+      } else if (chave(x.kp) === chave(y.kp)) { // vizinhos
+        por(deduzidas, x.s, "é", y.s, x.tipo); // trem é navio?
+        for (const z of lista)
+          if (z.ks === y.ks) por(deduzidas, x.s, z.v, z.p, z.tipo); // carro flutua?
+      }
+    }
+  const aleatorias = new Map();
+  for (const x of lista)
+    for (const y of lista) {
+      const id = x.ks + ">" + y.ks;
+      if (!ditas.has(id) && !deduzidas.has(id) && !sabe.has(chave(x.ks) + ">" + chave(y.ks)))
+        por(aleatorias, x.s, "é", y.s, x.tipo);
+    }
+  return { ditas: [...ditas.values()], deduzidas: [...deduzidas.values()], aleatorias: [...aleatorias.values()] };
+}
+
+const parentesco = async ([a, b], sim) =>
+  checar(await db.rpc("marcar_parentesco", { p_a: normalizar(a), p_b: normalizar(b), p_sim: sim }));
+
+function sortearTipo(lista) {
+  const vivas = lista.filter(q => q.peso > 0);
+  const t = Math.random();
+  const tipo = t < 0.60 ? "filosofico" : t < 0.95 ? "humano" : "matematico";
+  let grupo = vivas.filter(q => q.tipo === tipo);
+  if (!grupo.length) grupo = vivas;
+  let n = Math.random() * grupo.reduce((x, q) => x + q.peso, 0);
+  return grupo.find(q => (n -= q.peso) < 0);
+}
+
+function fazer(q) {
+  if (!q) return;
+  const frase = [q.s, q.v, q.p.toLowerCase()].filter(Boolean).join(" ");
+  perguntar(maiuscula(frase) + "?", q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p] });
+}
+
+async function carregar() {
+  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  const iguais = checar(await db.from("iguais").select("*"));
+  const pontos = checar(await db.from("parentesco").select("*"));
+  const q = perguntas(fatos(conceitos), iguais);
+  for (const x of [...q.ditas, ...q.deduzidas, ...q.aleatorias]) {
+    const par = pontos.find(p => p.a === normalizar(x.s) && p.b === normalizar(x.p));
+    x.peso = par ? Number(par.pontos) : 1;
+  }
+  return { conceitos, iguais, ...q };
 }
 
 // 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
 async function perguntaExtra() {
   const s = Math.random();
   if (s < 0.55) return;
-  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
-  const pares = conceitos.flatMap(c => c.respostas.map(r => ({ c, r })));
-  if (!pares.length) return;
-
-  // 60% filosófica, 35% humana, 5% matemática
-  const t = Math.random();
-  const tipo = t < 0.60 ? "filosofico" : t < 0.95 ? "humano" : "matematico";
-  let lista = pares.filter(p => p.r.tipo_pensamento === tipo);
-  if (!lista.length) lista = pares;
-  const { c, r } = sortear(lista);
-
-  if (s < 0.70)
-    return perguntar(`${limpo(c.termo)}, ${limpo(r.texto)}?`, c.termo, { confirma: r.texto });
-  if (s < 0.85) {
-    const alvo = sortear([c.termo, r.texto]);
-    return perguntar(`${sortear(VOCABULARIO.curiosidade)} “${limpo(alvo)}”?`, alvo);
-  }
+  const { conceitos, iguais, ditas, deduzidas, aleatorias } = await carregar();
+  if (s < 0.70) return ditas.length && fazer(sortearTipo(ditas));
+  if (s < 0.85) return fazer(sortearTipo(aleatorias)); // curiosidade
   if (s < 0.95) {
-    const teia = checar(await db.from("teia").select("*"));
-    const iguais = checar(await db.from("iguais").select("*"));
     const duvida = parecidos(conceitos, iguais);
     if (duvida && Math.random() < 0.5) {
       falar(`“${limpo(duvida[0])}” e “${limpo(duvida[1])}” são a mesma coisa?`);
       ultima = { igual: duvida.map(normalizar) };
       return;
     }
-    const chave = agrupar(iguais);
-    let ligacoes = ligar(lista, conceitos, teia, chave);
-    if (!ligacoes.length) ligacoes = ligar(pares, conceitos, teia, chave);
-    if (!ligacoes.length) return;
-    // quem tem mais pontos de vizinhança tem mais chance
-    let n = Math.random() * ligacoes.reduce((t, l) => t + l.peso, 0);
-    const l = ligacoes.find(x => (n -= x.peso) < 0) || ligacoes[0];
-    return perguntar(`${limpo(l.a)}, ${limpo(l.fim)}?`, l.a, { confirma: l.fim });
+    return fazer(sortearTipo(deduzidas)); // silogismo
   }
+  const comResposta = conceitos.filter(c => c.respostas.length);
+  if (!comResposta.length) return;
+  const c = sortear(comResposta);
   perguntar(`O que é “${limpo(c.termo)}”?`, c.termo, { passivo: true });
 }
 
