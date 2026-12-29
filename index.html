@@ -185,12 +185,52 @@ function perguntar(frase, termo, extra = {}) {
   ultima = { termo, pergunta: true, ...extra };
 }
 
+// Respostas do assunto + os B de "A é B", sem os pares com menos de 40% de "sim"
+async function montar(texto, c) {
+  const ka = normalizar(enxuto(texto));
+  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  const votos = checar(await db.from("parentesco").select("*").eq("a", ka));
+  const negado = t => votos.some(v => v.b === normalizar(enxuto(t)) && v.sims + v.naos > 0 && v.sims / (v.sims + v.naos) < 0.4);
+  const mapa = new Map();
+  for (const r of c?.respostas || [])
+    mapa.set(r.texto_normalizado, { texto: r.texto, quantidade: Number(r.quantidade) });
+  const extra = new Map();
+  for (const f of fatos(conceitos))
+    if (f.ks === ka && f.v === "é" && !mapa.has(f.kp))
+      extra.set(f.kp, { texto: f.p, quantidade: (extra.get(f.kp)?.quantidade || 0) + f.qtd });
+  const lista = [...mapa.values(), ...extra.values()].filter(r => !negado(r.texto));
+  const total = lista.reduce((t, r) => t + r.quantidade, 0);
+  for (const r of lista) {
+    const fr = r.quantidade / total;
+    r.tipo_pensamento = fr >= 0.8 ? "matematico" : fr >= 0.4 ? "humano" : "filosofico";
+  }
+  return { termo: c?.termo || texto, respostas: lista };
+}
+
 async function responderPergunta(texto) {
   if (!texto.trim().endsWith("?")) return false;
+  const salvo = await buscar(texto);
+  if (salvo?.respostas.length) {
+    ultima = null;
+    await responder(salvo);
+    return true;
+  }
+  const comum = limpo(texto.trim()).match(/^(.+?)\s+e\s+(.+?)\s+t[eê]m (alguma coisa|algo) em comum$/i);
+  if (comum) {
+    const ks = [comum[1], comum[2]].map(t => normalizar(enxuto(t)));
+    const linhas = checar(await db.from("parentesco").select("*").in("a", ks.map(k => "comum:" + k)));
+    const v = linhas.find(l => ks.includes(l.b) && l.sims + l.naos > 0);
+    if (!v) return false;
+    ultima = null;
+    const c = v.sims / (v.sims + v.naos);
+    falar(c >= 0.8 ? "Sim, têm." : c >= 0.4 ? "Acho que sim." : "Não.");
+    return true;
+  }
   const oque = limpo(texto.trim()).match(/^o que (é|e)\s+(.+)$/i);
   if (oque) {
-    const c = await buscar(oque[2]).then(x => x?.respostas.length ? x : buscar(enxuto(oque[2])));
-    if (!c?.respostas.length) return false;
+    const x = await buscar(oque[2]).then(x => x?.respostas.length ? x : buscar(enxuto(oque[2])));
+    const c = await montar(oque[2], x);
+    if (!c.respostas.length) return false;
     ultima = null;
     await responder(c);
     return true;
@@ -210,7 +250,7 @@ async function responderPergunta(texto) {
   }
   const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
   if (fatos(conceitos).some(f => f.ks === ka && f.kp === kb)) falar("Já me disseram que sim.");
-  else perguntar(`Ainda não sei. ${a} é ${b}, na sua opinião?`, a, { confirma: b, nega: [a, b] });
+  else perguntar(`Ainda não sei. ${a} é ${b}, na sua opinião?`, a, { confirma: b, nega: [a, b], frase: `${a} é ${b}` });
   return true;
 }
 
@@ -261,9 +301,10 @@ async function processar(texto) {
     return processar(texto); // mudou de assunto
   }
 
+  if (u?.frase) await gravar(u.frase, texto);
   if (u?.confirma) {
     const m = texto.trim().match(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*(.*)$/iu);
-    const primeira = m ? normalizar(m[1]) : n;
+    const primeira = /claro que n[aã]o/i.test(texto) ? "nao" : m ? normalizar(m[1]) : n;
     const sim = ["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(primeira);
     if (sim || ["nao", "errado", "falso", "mentira"].includes(primeira)) {
       if (sim && !u.comum) await gravar(u.termo, u.confirma);
@@ -283,8 +324,8 @@ async function processar(texto) {
     return perguntaExtra();
   }
 
-  const c = await buscar(texto);
-  if (!c?.respostas.length) return perguntar(sortear(VOCABULARIO.naoSabe) + ` (${texto})`, texto);
+  const c = await montar(texto, await buscar(texto));
+  if (!c.respostas.length) return perguntar(sortear(VOCABULARIO.naoSabe) + ` (${texto})`, texto);
 
   const s = Math.random();
   if (s < 0.10) return perguntar(`${sortear(VOCABULARIO.duvidaHumana)} (${c.termo})`, c.termo);
@@ -357,26 +398,30 @@ const maiuscula = t => t.charAt(0).toUpperCase() + t.slice(1);
 
 function fatos(conceitos) {
   const lista = [], frases = [];
+  let atual = 1;
   const novo = (s, v, p, tipo) => {
     s = enxuto(s); p = enxuto(p);
     if (!curto(s) || !curto(p) || ["sim", "nao"].includes(normalizar(p))) return;
     if (/(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
-    lista.push({ s, v, p, tipo, ks: normalizar(s), kp: normalizar(p) });
+    lista.push({ s, v, p, tipo, qtd: atual, ks: normalizar(s), kp: normalizar(p) });
   };
   const frase = (t, tipo) => {
     const m = limpo(t).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
-    if (m) novo(m[1], "é", m[3], tipo); else frases.push([limpo(t), tipo]);
+    if (m) novo(m[1], "é", m[3], tipo); else frases.push([limpo(t), tipo, atual]);
   };
   for (const c of conceitos)
     for (const r of c.respostas) {
       const sim = ["sim", "nao"].includes(r.texto_normalizado);
+      if (/^\s*(não|nao)(?!\p{L})|claro que n[aã]o/iu.test(r.texto)) continue;
+      atual = Number(r.quantidade) || 1;
       frase(c.termo, r.tipo_pensamento);
       if (sim) continue;
       frase(r.texto, r.tipo_pensamento);
       if (curto(enxuto(c.termo), 1)) novo(c.termo, "é", r.texto, r.tipo_pensamento);
     }
   const conhecidos = new Set(lista.map(f => f.ks));
-  for (const [t, tipo] of frases) {
+  for (const [t, tipo, qtd] of frases) {
+    atual = qtd;
     const [s, p, resto] = t.split(/\s+/);
     if (p && !resto && conhecidos.has(normalizar(s))) novo(s, "", p, tipo);
   }
@@ -436,7 +481,7 @@ function fazer(q) {
   const frase = [q.s, q.v, q.p.toLowerCase()].filter(Boolean).join(" ");
   const c = q.confianca;
   const fim = c >= 0.8 ? "." : c >= 0.4 ? ", não é?" : "?";
-  perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p] });
+  perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p], frase: maiuscula(frase) });
 }
 
 async function carregar() {
@@ -482,7 +527,7 @@ async function perguntarComum(conceitos) {
   let n = Math.random() * lista.reduce((t, q) => t + q.peso, 0);
   const q = lista.find(x => (n -= x.peso) < 0) || lista[0];
   const fim = q.confianca >= 0.8 ? "." : q.confianca >= 0.4 ? ", não é?" : "?";
-  perguntar(`${maiuscula(q.a)} e ${q.c} têm alguma coisa em comum${fim}`, q.a, { confirma: true, comum: [q.ka, q.kc] });
+  perguntar(`${maiuscula(q.a)} e ${q.c} têm alguma coisa em comum${fim}`, q.a, { confirma: true, comum: [q.ka, q.kc], frase: `${q.a} e ${q.c} têm alguma coisa em comum` });
   return true;
 }
 
