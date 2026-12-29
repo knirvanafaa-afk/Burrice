@@ -186,9 +186,37 @@ function perguntar(frase, termo, extra = {}) {
 }
 
 // Respostas do assunto + os B de "A é B", sem os pares com menos de 40% de "sim"
+async function tudo(tabela, colunas, ordem) {
+  const linhas = [];
+  for (let i = 0; ; i += 1000) {
+    let q = db.from(tabela).select(colunas);
+    for (const o of ordem) q = q.order(o);
+    const parte = checar(await q.range(i, i + 999));
+    linhas.push(...parte);
+    if (parte.length < 1000) return linhas;
+  }
+}
+const todosConceitos = () => tudo("conceitos", "*, respostas(*)", ["id"]);
+
+// Só os assuntos que podem conter "A é ..."
+async function relacionados(ka) {
+  const ids = new Set();
+  const seguro = ka.replace(/[\\%_]/g, "\\$&");
+  for (const fim of ["e", "tambem"]) {
+    const padrao = `%${seguro}${fim}%`;
+    checar(await db.from("conceitos").select("id").like("termo_normalizado", padrao)).forEach(x => ids.add(x.id));
+    checar(await db.from("respostas").select("conceito_id").like("texto_normalizado", padrao)).forEach(x => ids.add(x.conceito_id));
+  }
+  checar(await db.from("conceitos").select("id").eq("termo_normalizado", ka)).forEach(x => ids.add(x.id));
+  const lista = [...ids], saida = [];
+  for (let i = 0; i < lista.length; i += 100)
+    saida.push(...checar(await db.from("conceitos").select("*, respostas(*)").in("id", lista.slice(i, i + 100))));
+  return saida;
+}
+
 async function montar(texto, c) {
   const ka = normalizar(enxuto(texto));
-  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  const conceitos = await relacionados(ka);
   const votos = checar(await db.from("parentesco").select("*").eq("a", ka));
   const negado = t => votos.some(v => v.b === normalizar(enxuto(t)) && v.sims + v.naos > 0 && v.sims / (v.sims + v.naos) < 0.4);
   const mapa = new Map();
@@ -248,7 +276,7 @@ async function responderPergunta(texto) {
     falar(c >= 0.8 ? `Sim, ${a} é ${b}.` : c >= 0.4 ? "Acho que sim." : "Não.");
     return true;
   }
-  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  const conceitos = await todosConceitos();
   if (fatos(conceitos).some(f => f.ks === ka && f.kp === kb)) falar("Já me disseram que sim.");
   else perguntar(`Ainda não sei. ${a} é ${b}, na sua opinião?`, a, { confirma: b, nega: [a, b], frase: `${a} é ${b}` });
   return true;
@@ -312,6 +340,14 @@ async function processar(texto) {
       if (u.nega) await parentesco(u.nega, sim);
       const resto = m?.[2] || "";
       if (/\p{L}|\p{N}/u.test(resto)) await gravar(u.termo, resto);
+      const certo = !sim && limpo(resto).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
+      if (certo) {
+        const a = enxuto(certo[1]), b = enxuto(certo[3]);
+        if (curto(a) && curto(b) && !/^(não|nao)(\s|$)/i.test(b)) {
+          await gravar(a, b);
+          await parentesco([a, b], true);
+        }
+      }
       falar(sortear(VOCABULARIO.confirmacao));
       return;
     }
@@ -336,7 +372,7 @@ async function processar(texto) {
 async function gancho(texto) {
   if (texto.trim().split(/\s+/).length < 2) return false;
   const fim = ultimaPalavra(texto), eu = normalizar(texto);
-  const todos = checar(await db.from("conceitos").select("termo, respostas(texto)"));
+  const todos = await tudo("conceitos", "termo, respostas(texto)", ["id"]);
   const alvos = todos.flatMap(c => [c.termo, ...c.respostas.map(r => r.texto)])
     .filter(t => normalizar(t) !== eu && ultimaPalavra(t) === fim);
   if (!alvos.length) return false;
@@ -406,6 +442,7 @@ function fatos(conceitos) {
     lista.push({ s, v, p, tipo, qtd: atual, ks: normalizar(s), kp: normalizar(p) });
   };
   const frase = (t, tipo) => {
+    t = t.replace(/\s+tamb[eé]m(?=\s|$)/gi, "");
     const m = limpo(t).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
     if (m) novo(m[1], "é", m[3], tipo); else frases.push([limpo(t), tipo, atual]);
   };
@@ -485,9 +522,9 @@ function fazer(q) {
 }
 
 async function carregar() {
-  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
-  const iguais = checar(await db.from("iguais").select("*"));
-  const pontos = checar(await db.from("parentesco").select("*"));
+  const conceitos = await todosConceitos();
+  const iguais = await tudo("iguais", "*", ["a", "b"]);
+  const pontos = await tudo("parentesco", "*", ["a", "b"]);
   const q = perguntas(fatos(conceitos), iguais);
   for (const x of [...q.ditas, ...q.deduzidas, ...q.aleatorias]) {
     const par = pontos.find(p => p.a === normalizar(x.s) && p.b === normalizar(x.p));
@@ -517,7 +554,7 @@ function indiretos(lista) {
 }
 
 async function perguntarComum(conceitos) {
-  const pontos = checar(await db.from("parentesco").select("*"));
+  const pontos = await tudo("parentesco", "*", ["a", "b"]);
   const lista = indiretos(fatos(conceitos)).map(q => {
     const par = pontos.find(p => p.a === "comum:" + q.ka && p.b === q.kc);
     const votos = par ? par.sims + par.naos : 0;
@@ -532,8 +569,8 @@ async function perguntarComum(conceitos) {
 }
 
 // 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
-async function perguntaExtra() {
-  const s = Math.random();
+async function perguntaExtra(forcar) {
+  const s = forcar ? 0.55 + Math.random() * 0.45 : Math.random();
   if (s < 0.55) return;
   const { conceitos, iguais, ditas, deduzidas, aleatorias } = await carregar();
   if (s < 0.70) return ditas.length && fazer(sortearTipo(ditas));
@@ -554,7 +591,19 @@ async function perguntaExtra() {
   perguntar(`O que é “${limpo(c.termo)}”?`, c.termo, { passivo: true });
 }
 
-let ocupado = false;
+let ocupado = false, relogio;
+function esperar() {
+  clearTimeout(relogio);
+  relogio = setTimeout(async () => {
+    // nunca duas perguntas seguidas, nem por cima do que está sendo digitado
+    if (ocupado || ultima?.pergunta || ultima?.poda || userInput.value.trim() || document.hidden) return;
+    ocupado = true;
+    try { await perguntaExtra(true); }
+    catch (e) { falar("Erro no banco de dados: " + e.message); }
+    ocupado = false;
+  }, 30000);
+}
+userInput.addEventListener("input", () => { if (relogio) esperar(); });
 async function enviar() {
   const texto = userInput.value.trim();
   if (!texto || ocupado) return;
@@ -564,6 +613,7 @@ async function enviar() {
   try { await processar(texto); }
   catch (e) { falar("Erro no banco de dados: " + e.message); }
   ocupado = false;
+  esperar();
 }
 btnEnviar.onclick = enviar;
 userInput.addEventListener("keydown", e => { if (e.key === "Enter") enviar(); });
