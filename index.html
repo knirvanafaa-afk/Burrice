@@ -166,6 +166,7 @@ function falar(texto, classe = "ba") {
   const d = document.createElement("div");
   d.className = "msg " + classe;
   d.textContent = texto;
+  d.style.whiteSpace = "pre-line";
   chat.appendChild(d);
   chat.scrollTop = chat.scrollHeight;
 }
@@ -184,16 +185,61 @@ function perguntar(frase, termo, extra = {}) {
   ultima = { termo, pergunta: true, ...extra };
 }
 
+async function responderPergunta(texto) {
+  if (!texto.trim().endsWith("?")) return false;
+  const oque = limpo(texto.trim()).match(/^o que (é|e)\s+(.+)$/i);
+  if (oque) {
+    const c = await buscar(oque[2]).then(x => x?.respostas.length ? x : buscar(enxuto(oque[2])));
+    if (!c?.respostas.length) return false;
+    ultima = null;
+    await responder(c);
+    return true;
+  }
+  const m = limpo(texto.trim()).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
+  if (!m) return false;
+  const a = enxuto(m[1]), b = enxuto(m[3]);
+  if (!curto(a) || !curto(b) || /(^|\s)(que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return false;
+  const ka = normalizar(a), kb = normalizar(b);
+  const par = checar(await db.from("parentesco").select("*").eq("a", ka).eq("b", kb).maybeSingle());
+  const votos = par ? par.sims + par.naos : 0;
+  ultima = null;
+  if (votos) {
+    const c = par.sims / votos;
+    falar(c >= 0.8 ? `Sim, ${a} é ${b}.` : c >= 0.4 ? "Acho que sim." : "Não.");
+    return true;
+  }
+  const conceitos = checar(await db.from("conceitos").select("*, respostas(*)"));
+  if (fatos(conceitos).some(f => f.ks === ka && f.kp === kb)) falar("Já me disseram que sim.");
+  else perguntar(`Ainda não sei. ${a} é ${b}, na sua opinião?`, a, { confirma: b, nega: [a, b] });
+  return true;
+}
+
 async function processar(texto) {
+  if (!/^(testar_teia|executar_poda_anual)$/i.test(texto.trim()) && !ultima?.poda && await responderPergunta(texto)) return;
   const u = ultima;
   ultima = null;
   const n = normalizar(texto);
 
   if (u?.poda) {
     if (n !== "sim") return falar("Poda cancelada.");
-    checar(await db.rpc("podar"));
-    return falar("Poda concluída.");
+    const rel = checar(await db.rpc("podar"));
+    const linhas = rel.apagadas.slice(0, 30).map(x => `• "${x.texto}", em "${x.termo}": ${x.motivo}`);
+    if (rel.apagadas.length > 30) linhas.push(`• e mais ${rel.apagadas.length - 30}`);
+    return falar([
+      "Poda concluída",
+      `Apagadas: ${rel.apagadas.length} respostas`, ...linhas,
+      `Termos removidos: ${rel.termos}`,
+      `Mantidas: ${rel.poucas + rel.acima} respostas`,
+      `• ${rel.poucas} porque o termo ainda não tem 10.000 respostas`,
+      `• ${rel.acima} porque estão acima do mínimo`
+    ].join("\n"));
   }
+  if (texto.trim().toLowerCase() === "testar_vizinhos") {
+    const { conceitos } = await carregar();
+    if (!await perguntarComum(conceitos)) falar("Ainda não há vizinhos indiretos.");
+    return;
+  }
+
   if (texto.trim().toLowerCase() === "testar_teia") {
     const { deduzidas } = await carregar();
     falar(`${deduzidas.length} perguntas possíveis.`);
@@ -220,7 +266,8 @@ async function processar(texto) {
     const primeira = m ? normalizar(m[1]) : n;
     const sim = ["sim", "e", "isso", "exato", "correto", "verdade", "claro"].includes(primeira);
     if (sim || ["nao", "errado", "falso", "mentira"].includes(primeira)) {
-      if (sim) await gravar(u.termo, u.confirma);
+      if (sim && !u.comum) await gravar(u.termo, u.confirma);
+      if (u.comum) checar(await db.rpc("marcar_parentesco", { p_a: "comum:" + u.comum[0], p_b: u.comum[1], p_sim: sim }));
       if (u.nega) await parentesco(u.nega, sim);
       const resto = m?.[2] || "";
       if (/\p{L}|\p{N}/u.test(resto)) await gravar(u.termo, resto);
@@ -406,6 +453,39 @@ async function carregar() {
   return { conceitos, iguais, ...q };
 }
 
+// Vizinho do vizinho: A e C sem nada em comum, mas os dois ligados a B
+function indiretos(lista) {
+  const props = new Map(), nomes = new Map();
+  for (const f of lista) {
+    if (!props.has(f.ks)) props.set(f.ks, new Set());
+    props.get(f.ks).add(f.kp);
+    nomes.set(f.ks, f.s);
+  }
+  const vizinhos = (a, b) => a !== b && [...props.get(a)].some(p => props.get(b).has(p));
+  const chaves = [...props.keys()], saida = [];
+  chaves.forEach((a, i) => chaves.slice(i + 1).forEach(c => {
+    if (vizinhos(a, c) || props.get(a).has(c) || props.get(c).has(a)) return;
+    if (chaves.some(b => vizinhos(a, b) && vizinhos(b, c)))
+      saida.push({ a: nomes.get(a), c: nomes.get(c), ka: a, kc: c });
+  }));
+  return saida;
+}
+
+async function perguntarComum(conceitos) {
+  const pontos = checar(await db.from("parentesco").select("*"));
+  const lista = indiretos(fatos(conceitos)).map(q => {
+    const par = pontos.find(p => p.a === "comum:" + q.ka && p.b === q.kc);
+    const votos = par ? par.sims + par.naos : 0;
+    return { ...q, peso: par ? Number(par.pontos) : 1, confianca: votos ? par.sims / votos : null };
+  }).filter(q => q.peso > 0);
+  if (!lista.length) return false;
+  let n = Math.random() * lista.reduce((t, q) => t + q.peso, 0);
+  const q = lista.find(x => (n -= x.peso) < 0) || lista[0];
+  const fim = q.confianca >= 0.8 ? "." : q.confianca >= 0.4 ? ", não é?" : "?";
+  perguntar(`${maiuscula(q.a)} e ${q.c} têm alguma coisa em comum${fim}`, q.a, { confirma: true, comum: [q.ka, q.kc] });
+  return true;
+}
+
 // 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
 async function perguntaExtra() {
   const s = Math.random();
@@ -420,6 +500,7 @@ async function perguntaExtra() {
       ultima = { igual: duvida.map(normalizar) };
       return;
     }
+    if (Math.random() < 0.2 && await perguntarComum(conceitos)) return;
     return fazer(sortearTipo(deduzidas)); // silogismo
   }
   const comResposta = conceitos.filter(c => c.respostas.length);
