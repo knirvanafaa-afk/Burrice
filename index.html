@@ -162,10 +162,15 @@ const ultimaPalavra = t => normalizar(t.trim().split(/\s+/).pop());
 const limpo = t => t.replace(/[?!.,\s]+$/, ""); // tira pontuação final
 let ultima = null; // última fala do Ômega7 que espera resposta
 
-function falar(texto, classe = "ba") {
+function falar(texto, classe = "ba", negrito) {
   const d = document.createElement("div");
   d.className = "msg " + classe;
   d.textContent = texto;
+  if (negrito) {
+    const b = document.createElement("b");
+    b.textContent = `(${negrito})`;
+    d.append(" ", b);
+  }
   d.style.whiteSpace = "pre-line";
   chat.appendChild(d);
   chat.scrollTop = chat.scrollHeight;
@@ -181,7 +186,7 @@ const buscar = async termo => checar(await db.from("conceitos").select("*, respo
 
 // pergunta = true: a resposta do usuário só ensina, não abre outro assunto
 function perguntar(frase, termo, extra = {}) {
-  falar(frase);
+  falar(frase, "ba", extra.negrito);
   ultima = { termo, pergunta: true, ...extra };
 }
 
@@ -332,6 +337,48 @@ async function responderPergunta(texto) {
   return true;
 }
 
+async function status() {
+  const { conceitos, iguais, deduzidas } = await carregar();
+  const teia = await tudo("teia", "*", ["id"]);
+  const pares = await tudo("parentesco", "*", ["a", "b"]);
+  const com = conceitos.filter(c => c.respostas.length);
+  const n = com.map(c => c.respostas.length), total = n.reduce((a, b) => a + b, 0);
+  const media = (a, b) => b ? (a / b).toFixed(1).replace(".", ",") : "0";
+  const extremo = v => {
+    const l = com.filter(c => c.respostas.length === v);
+    return `"${l[0].termo}" (${v})` + (l.length > 1 ? ` e mais ${l.length - 1}` : "");
+  };
+  const tipos = { matematico: 0, humano: 0, filosofico: 0 };
+  let podar = 0;
+  for (const c of com) {
+    tipos[[...juntar(c.respostas, iguais)].sort((a, b) => b.quantidade - a.quantidade)[0].tipo_pensamento]++;
+    const q = c.respostas.map(r => Number(r.quantidade)), soma = q.reduce((a, b) => a + b, 0);
+    const semConsenso = soma >= 10000 && Math.max(...q) < soma * 0.001;
+    podar += q.filter(x => x <= 0 || semConsenso || (soma >= 10000 && x < soma * 0.0001)).length;
+  }
+  const props = new Map();
+  for (const f of fatos(conceitos)) props.set(f.ks, (props.get(f.ks) || new Set()).add(f.kp));
+  const termos = [...props.values()];
+  const vizinhos = termos.reduce((t, a) => t + termos.filter(b => a !== b && [...a].some(p => b.has(p))).length, 0);
+  falar([
+    "Status do Ômega7",
+    `Conceitos: ${conceitos.length}`,
+    `Respostas diferentes: ${total}`,
+    `Média por conceito: ${media(total, com.length)}`,
+    ...(com.length ? [`Com mais: ${extremo(Math.max(...n))}`, `Com menos: ${extremo(Math.min(...n))}`] : []),
+    `Matemáticos: ${tipos.matematico}`,
+    `Humanos: ${tipos.humano}`,
+    `Filosóficos: ${tipos.filosofico}`,
+    `Silogismos possíveis: ${deduzidas.filter(q => !q.inversa).length}`,
+    `Inversões possíveis: ${deduzidas.filter(q => q.inversa).length}`,
+    `Ligações da teia: ${teia.length} (média ${media(teia.length, conceitos.length)} por conceito)`,
+    `Média de vizinhos por termo: ${media(vizinhos, termos.length)}`,
+    `Votos: ${pares.reduce((t, p) => t + p.sims, 0)} sim, ${pares.reduce((t, p) => t + p.naos, 0)} não`,
+    `Na lista para confirmar: ${fila.length}`,
+    `A poda apagaria hoje: ${podar} respostas`
+  ].join("\n"));
+}
+
 async function processar(texto) {
   if (!/^(testar_teia|executar_poda_anual)$/i.test(texto.trim()) && !ultima?.poda && await responderPergunta(texto)) return;
   const u = ultima;
@@ -357,6 +404,8 @@ async function processar(texto) {
     if (!await perguntarComum(conceitos)) falar("Ainda não há vizinhos indiretos.");
     return;
   }
+
+  if (texto.trim().toLowerCase() === "atualizar_status") return status();
 
   if (texto.trim().toLowerCase() === "testar_teia") {
     const { deduzidas } = await carregar();
@@ -430,10 +479,10 @@ async function processar(texto) {
   }
 
   const c = await montar(texto, await buscar(texto));
-  if (!c.respostas.length) return perguntar(sortear(VOCABULARIO.naoSabe) + ` (${texto})`, texto);
+  if (!c.respostas.length) return perguntar(sortear(VOCABULARIO.naoSabe), texto, { negrito: texto });
 
   const s = Math.random();
-  if (s < 0.10) return perguntar(`${sortear(VOCABULARIO.duvidaHumana)} (${c.termo})`, c.termo);
+  if (s < 0.10) return perguntar(sortear(VOCABULARIO.duvidaHumana), c.termo, { negrito: c.termo });
   if (s < 0.20 && await gancho(texto)) return;
   return responder(c);
 }
@@ -576,6 +625,12 @@ function perguntas(lista, iguais) {
           if (z.ks === y.ks) por(deduzidas, x.s, z.v, z.p, z.tipo); // carro flutua?
       }
     }
+  for (const f of lista) {
+    if (f.v !== "é") continue;
+    const id = f.kp + ">" + f.ks, nova = !deduzidas.has(id);
+    por(deduzidas, f.p, "é", f.s, f.tipo);
+    if (nova && deduzidas.has(id)) deduzidas.get(id).inversa = true;
+  }
   const aleatorias = new Map();
   for (const x of lista)
     for (const y of lista) {
@@ -608,7 +663,7 @@ function sortearTipo(lista) {
 function fazer(q) {
   if (!q) return;
   const frase = [q.s, q.v, q.p.toLowerCase()].filter(Boolean).join(" ");
-  const c = q.confianca;
+  const c = q.inversa ? null : q.confianca;
   const fim = c >= 0.8 ? "." : c >= 0.4 ? ", não é?" : "?";
   perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p], frase: maiuscula(frase) });
 }
@@ -743,7 +798,7 @@ async function enviar() {
   userInput.value = "";
   falar(texto, "user");
   const novas = palavras(texto.replace(/^(sim|não|nao)(?!\p{L})/iu, ""));
-  if (novas.length && !/^(testar_|executar_)/i.test(texto)) { anterior = assunto; assunto = new Set(novas); }
+  if (novas.length && !/^(testar_|executar_|atualizar_)/i.test(texto)) { anterior = assunto; assunto = new Set(novas); }
   try { await processar(texto); }
   catch (e) { falar("Erro no banco de dados: " + e.message); }
   ocupado = false;
