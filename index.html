@@ -553,7 +553,7 @@ function indiretos(lista) {
   return saida;
 }
 
-async function perguntarComum(conceitos) {
+async function perguntarComum(conceitos, filtrar = l => l) {
   const pontos = await tudo("parentesco", "*", ["a", "b"]);
   const lista = indiretos(fatos(conceitos)).map(q => {
     const par = pontos.find(p => p.a === "comum:" + q.ka && p.b === q.kc);
@@ -561,20 +561,44 @@ async function perguntarComum(conceitos) {
     return { ...q, peso: par ? Number(par.pontos) : 1, confianca: votos ? par.sims / votos : null };
   }).filter(q => q.peso > 0);
   if (!lista.length) return false;
-  let n = Math.random() * lista.reduce((t, q) => t + q.peso, 0);
-  const q = lista.find(x => (n -= x.peso) < 0) || lista[0];
+  const opcoes = filtrar(lista, q => `${q.a} ${q.c}`);
+  let n = Math.random() * opcoes.reduce((t, q) => t + q.peso, 0);
+  const q = opcoes.find(x => (n -= x.peso) < 0) || opcoes[0];
   const fim = q.confianca >= 0.8 ? "." : q.confianca >= 0.4 ? ", não é?" : "?";
   perguntar(`${maiuscula(q.a)} e ${q.c} têm alguma coisa em comum${fim}`, q.a, { confirma: true, comum: [q.ka, q.kc], frase: `${q.a} e ${q.c} têm alguma coisa em comum` });
   return true;
 }
 
 // 55% nada, 15% confirmação, 15% curiosidade, 10% silogismo, 5% passivo
+// Assunto: palavras principais da última frase ("países" = "país")
+let assunto = new Set();
+const IGNORAR = new Set("que uma uns com para pra pro todo toda todos sao ser tem esta muito voce nao sim isso dos das como mas por porque seu sua meu minha bem ele ela mais tambem".split(" "));
+const palavras = t => t.split(/\s+/).map(p => normalizar(p).replace(/(?<=s)es$/, "").replace(/s$/, ""))
+  .filter(p => p.length > 2 && !IGNORAR.has(p));
+
+// 60% continua no assunto, 40% puxa outro
+function seletor(conceitos) {
+  const liga = new Set(assunto);
+  for (const f of fatos(conceitos)) {
+    const par = palavras(`${f.s} ${f.p}`);
+    if (par.some(p => assunto.has(p))) par.forEach(p => liga.add(p));
+  }
+  const dentro = Math.random() < 0.6;
+  return (lista, texto) => {
+    if (!assunto.size) return lista;
+    const r = lista.filter(x => palavras(texto(x)).some(p => liga.has(p)) === dentro);
+    return r.length ? r : lista;
+  };
+}
+const dizer = q => `${q.s} ${q.p}`;
+
 async function perguntaExtra(forcar) {
   const s = forcar ? 0.55 + Math.random() * 0.45 : Math.random();
   if (s < 0.55) return;
   const { conceitos, iguais, ditas, deduzidas, aleatorias } = await carregar();
-  if (s < 0.70) return ditas.length && fazer(sortearTipo(ditas));
-  if (s < 0.85) return fazer(sortearTipo(aleatorias)); // curiosidade
+  const filtrar = seletor(conceitos);
+  if (s < 0.70) return fazer(sortearTipo(filtrar(ditas, dizer)));
+  if (s < 0.85) return fazer(sortearTipo(filtrar(aleatorias, dizer))); // curiosidade
   if (s < 0.95) {
     const duvida = parecidos(conceitos, iguais);
     if (duvida && Math.random() < 0.5) {
@@ -582,12 +606,12 @@ async function perguntaExtra(forcar) {
       ultima = { igual: duvida.map(normalizar) };
       return;
     }
-    if (Math.random() < 0.2 && await perguntarComum(conceitos)) return;
-    return fazer(sortearTipo(deduzidas)); // silogismo
+    if (Math.random() < 0.2 && await perguntarComum(conceitos, filtrar)) return;
+    return fazer(sortearTipo(filtrar(deduzidas, dizer))); // silogismo
   }
   const comResposta = conceitos.filter(c => c.respostas.length);
   if (!comResposta.length) return;
-  const c = sortear(comResposta);
+  const c = sortear(filtrar(comResposta, x => x.termo));
   perguntar(`O que é “${limpo(c.termo)}”?`, c.termo, { passivo: true });
 }
 
@@ -610,6 +634,8 @@ async function enviar() {
   ocupado = true;
   userInput.value = "";
   falar(texto, "user");
+  const novas = palavras(texto.replace(/^(sim|não|nao)(?!\p{L})/iu, ""));
+  if (novas.length && !/^(testar_|executar_)/i.test(texto)) assunto = new Set(novas);
   try { await processar(texto); }
   catch (e) { falar("Erro no banco de dados: " + e.message); }
   ocupado = false;
