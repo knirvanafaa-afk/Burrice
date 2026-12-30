@@ -235,6 +235,52 @@ async function montar(texto, c) {
   return { termo: c?.termo || texto, respostas: lista };
 }
 
+// "X é Y" ensinado por você (aceita frases maiores)
+function afirmacao(t) {
+  const m = limpo(t.trim().replace(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*/iu, "")).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
+  if (!m) return null;
+  const a = enxuto(m[1]), b = enxuto(m[3]);
+  if (!curto(a, 3) || !curto(b, 4) || /(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return null;
+  return [a, b];
+}
+
+// Fila de prioridade: o que falta confirmar
+let fila = [];
+try { fila = JSON.parse(localStorage.getItem("fila")) || []; } catch {}
+const salvarFila = () => { try { localStorage.setItem("fila", JSON.stringify(fila)); } catch {} };
+function enfileirar(a, b, duvida = false) {
+  const id = normalizar(a) + ">" + normalizar(b);
+  if (normalizar(a) === normalizar(b) || fila.some(f => f.id === id)) return;
+  fila.push({ id, a, b, duvida });
+  fila = fila.slice(-50);
+  salvarFila();
+}
+async function perguntarFila() {
+  const [f] = fila.splice(Math.floor(Math.random() * fila.length), 1);
+  salvarFila();
+  if (f.duvida)
+    return perguntar(`${maiuscula(f.a)} também é ${f.b}?`, f.a, { confirma: f.b, nega: [f.a, f.b], frase: `${f.a} é ${f.b}` });
+  const par = checar(await db.from("parentesco").select("*").eq("a", normalizar(f.a)).eq("b", normalizar(f.b)).maybeSingle());
+  const votos = par ? par.sims + par.naos : 0;
+  fazer({ s: f.a, v: "é", p: f.b, confianca: votos ? par.sims / votos : null });
+}
+
+// Soma, só na conta, as respostas que você confirmou serem iguais
+function juntar(respostas, iguais) {
+  const chave = agrupar(iguais), grupos = new Map();
+  for (const r of [...respostas].sort((a, b) => b.quantidade - a.quantidade)) {
+    const k = chave(r.texto_normalizado || normalizar(r.texto));
+    if (grupos.has(k)) grupos.get(k).quantidade += Number(r.quantidade);
+    else grupos.set(k, { ...r, quantidade: Number(r.quantidade) });
+  }
+  const lista = [...grupos.values()], total = lista.reduce((t, r) => t + r.quantidade, 0);
+  for (const r of lista) {
+    const f = r.quantidade / total;
+    r.tipo_pensamento = f >= 0.8 ? "matematico" : f >= 0.4 ? "humano" : "filosofico";
+  }
+  return lista;
+}
+
 async function responderPergunta(texto) {
   if (!texto.trim().endsWith("?")) return false;
   const salvo = await buscar(texto);
@@ -266,7 +312,7 @@ async function responderPergunta(texto) {
   const m = limpo(texto.trim()).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
   if (!m) return false;
   const a = enxuto(m[1]), b = enxuto(m[3]);
-  if (!curto(a) || !curto(b) || /(^|\s)(que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return false;
+  if (!curto(a, 3) || !curto(b, 4) || /(^|\s)(que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return false;
   const ka = normalizar(a), kb = normalizar(b);
   const par = checar(await db.from("parentesco").select("*").eq("a", ka).eq("b", kb).maybeSingle());
   const votos = par ? par.sims + par.naos : 0;
@@ -330,6 +376,19 @@ async function processar(texto) {
   }
 
   if (u?.frase) await gravar(u.frase, texto);
+  const nao = limpo(texto.trim()).match(/^(?:(?:não|nao)[\s,.!]+)?(.+?)\s+(?:não|nao)\s+(?:é|e)\s+(.+)$/i);
+  if (nao) {
+    const par = [enxuto(nao[1]), enxuto(nao[2])];
+    const repetido = u?.nega && par.map(normalizar).join() === u.nega.map(normalizar).join();
+    if (!repetido && curto(par[0], 3) && curto(par[1], 4)) await parentesco(par, false);
+  }
+  const dito = afirmacao(texto);
+  if (dito) {
+    enfileirar(...dito);
+    const negou = /^\s*(não|nao)(?!\p{L})/iu.test(texto);
+    if (u?.nega && !negou && !/^\s*sim(?!\p{L})/iu.test(texto) && dito.map(normalizar).join() !== u.nega.map(normalizar).join())
+      enfileirar(u.nega[0], u.nega[1], true);
+  }
   if (u?.confirma) {
     const m = texto.trim().match(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*(.*)$/iu);
     const primeira = /claro que n[aã]o/i.test(texto) ? "nao" : m ? normalizar(m[1]) : n;
@@ -343,7 +402,7 @@ async function processar(texto) {
       const certo = !sim && limpo(resto).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
       if (certo) {
         const a = enxuto(certo[1]), b = enxuto(certo[3]);
-        if (curto(a) && curto(b) && !/^(não|nao)(\s|$)/i.test(b)) {
+        if (curto(a, 3) && curto(b, 4) && !/^(não|nao)(\s|$)/i.test(b)) {
           await gravar(a, b);
           await parentesco([a, b], true);
         }
@@ -366,7 +425,7 @@ async function processar(texto) {
   const s = Math.random();
   if (s < 0.10) return perguntar(`${sortear(VOCABULARIO.duvidaHumana)} (${c.termo})`, c.termo);
   if (s < 0.20 && await gancho(texto)) return;
-  responder(c);
+  return responder(c);
 }
 
 async function gancho(texto) {
@@ -390,14 +449,16 @@ function escolher(lista) {
   return ordem.find(r => (s -= r.quantidade) < 0) || ordem[0];
 }
 
-function responder(c) {
-  const r = escolher(c.respostas);
+async function responder(c) {
+  const r = escolher(juntar(c.respostas, await tudo("iguais", "*", ["a", "b"])));
   if (r.tipo_pensamento === "filosofico") {
     if (Math.random() < 0.4)
       return perguntar(`${r.texto}? ${sortear(VOCABULARIO.filosofica)}`, c.termo, { confirma: r.texto });
     falar(r.texto + "?");
   } else falar(r.texto);
-  ultima = { termo: r.texto };
+  const espera = r.tipo_pensamento === "filosofico" || /\?[^\p{L}\p{N}]*$/u.test(r.texto);
+  ultima = { termo: r.texto, espera };
+  if (espera) return;
   return perguntaExtra();
 }
 
@@ -414,10 +475,14 @@ function agrupar(iguais) {
 function parecidos(conceitos, iguais) {
   const vistos = new Set(iguais.map(i => [i.a, i.b].sort().join("|")));
   const grupos = {};
-  for (const t of conceitos.flatMap(c => [c.termo, ...c.respostas.map(r => r.texto)])) {
-    const nucleo = normalizar(t.split(/\s+/)
-      .filter(p => !/^(é|e|um|uma|o|a|os|as)[.,!?]*$/i.test(p)).join(" "));
-    if (!nucleo) continue;
+  const textos = conceitos.flatMap(c => [[c.termo, c.termo], ...c.respostas.map(r => {
+    const resto = r.texto.match(/^(.+?)\s+(é|e)\s+(.+)$/i);
+    return [r.texto, resto && normalizar(enxuto(resto[1])) === normalizar(enxuto(c.termo)) ? resto[3] : r.texto];
+  })]);
+  for (const [t, base] of textos) {
+    const nucleo = [...new Set(base.split(/\s+/)
+      .filter(p => !/^(é|e|um|uma|o|a|os|as|de|do|da)[.,!?]*$/i.test(p)).map(normalizar))].sort().join(" ");
+    if (!nucleo || /^(sim|não|nao)$/i.test(limpo(t.trim()))) continue;
     const g = grupos[nucleo] ||= new Map();
     const n = normalizar(t);
     for (const [m, outro] of g)
@@ -437,7 +502,7 @@ function fatos(conceitos) {
   let atual = 1;
   const novo = (s, v, p, tipo) => {
     s = enxuto(s); p = enxuto(p);
-    if (!curto(s) || !curto(p) || ["sim", "nao"].includes(normalizar(p))) return;
+    if (!curto(s, 3) || !curto(p, 4) || ["sim", "nao"].includes(normalizar(p))) return;
     if (/(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
     lista.push({ s, v, p, tipo, qtd: atual, ks: normalizar(s), kp: normalizar(p) });
   };
@@ -525,7 +590,7 @@ async function carregar() {
   const conceitos = await todosConceitos();
   const iguais = await tudo("iguais", "*", ["a", "b"]);
   const pontos = await tudo("parentesco", "*", ["a", "b"]);
-  const q = perguntas(fatos(conceitos), iguais);
+  const q = perguntas(fatos(conceitos.map(c => ({ ...c, respostas: juntar(c.respostas, iguais) }))), iguais);
   for (const x of [...q.ditas, ...q.deduzidas, ...q.aleatorias]) {
     const par = pontos.find(p => p.a === normalizar(x.s) && p.b === normalizar(x.p));
     x.peso = par ? Number(par.pontos) : 1;
@@ -595,6 +660,7 @@ const dizer = q => `${q.s} ${q.p}`;
 async function perguntaExtra(forcar) {
   const s = forcar ? 0.55 + Math.random() * 0.45 : Math.random();
   if (s < 0.55) return;
+  if (s < 0.95 && fila.length && Math.random() < 0.7) return perguntarFila();
   const { conceitos, iguais, ditas, deduzidas, aleatorias } = await carregar();
   const filtrar = seletor(conceitos);
   if (s < 0.70) return fazer(sortearTipo(filtrar(ditas, dizer)));
@@ -620,7 +686,7 @@ function esperar() {
   clearTimeout(relogio);
   relogio = setTimeout(async () => {
     // nunca duas perguntas seguidas, nem por cima do que está sendo digitado
-    if (ocupado || ultima?.pergunta || ultima?.poda || userInput.value.trim() || document.hidden) return;
+    if (ocupado || ultima?.pergunta || ultima?.espera || ultima?.poda || userInput.value.trim() || document.hidden) return;
     ocupado = true;
     try { await perguntaExtra(true); }
     catch (e) { falar("Erro no banco de dados: " + e.message); }
