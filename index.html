@@ -236,17 +236,19 @@ async function montar(texto, c) {
 }
 
 // "X é Y" ensinado por você (aceita frases maiores)
+const doisE = t => /(^|\s)é(\s|$)/i.test(t);
 function afirmacao(t) {
   const m = limpo(t.trim().replace(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*/iu, "")).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
   if (!m) return null;
   const a = enxuto(m[1]), b = enxuto(m[3]);
-  if (!curto(a, 3) || !curto(b, 4) || /(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return null;
+  if (!curto(a, 3) || !curto(b, 4) || doisE(a) || doisE(b) || /(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return null;
   return [a, b];
 }
 
 // Fila de prioridade: o que falta confirmar
 let fila = [];
 try { fila = JSON.parse(localStorage.getItem("fila")) || []; } catch {}
+fila = fila.filter(f => !/(^|\s)é(\s|$)/i.test(f.a) && !/(^|\s)é(\s|$)/i.test(f.b));
 const salvarFila = () => { try { localStorage.setItem("fila", JSON.stringify(fila)); } catch {} };
 function enfileirar(a, b, duvida = false) {
   const id = normalizar(a) + ">" + normalizar(b);
@@ -368,9 +370,15 @@ async function processar(texto) {
   }
 
   if (u?.igual) {
-    if (n === "sim" || n === "nao") {
-      checar(await db.rpc("marcar_igual", { p_a: u.igual[0], p_b: u.igual[1], p_sao: n === "sim" }));
-      return falar(sortear(VOCABULARIO.confirmacao));
+    const t = texto.trim();
+    const sim = t.match(/^sim(?!\p{L})[\s,.!;:-]*(.*)$/iu);
+    const nao = t.match(/^(?:não|nao)(?:\s*$|\s*[,.!;:-]+\s*(.*)$)/iu);
+    const resto = (sim || nao)?.[1] || "";
+    if (sim || (nao && !/^(sei|entendi|quero)(?!\p{L})/iu.test(resto))) {
+      checar(await db.rpc("marcar_igual", { p_a: u.igual[0], p_b: u.igual[1], p_sao: !!sim }));
+      falar(sortear(VOCABULARIO.confirmacao));
+      if (/\p{L}|\p{N}/u.test(resto) && !["e", "isso", "mesmo"].includes(normalizar(resto))) return processar(resto);
+      return;
     }
     return processar(texto); // mudou de assunto
   }
@@ -502,7 +510,7 @@ function fatos(conceitos) {
   let atual = 1;
   const novo = (s, v, p, tipo) => {
     s = enxuto(s); p = enxuto(p);
-    if (!curto(s, 3) || !curto(p, 4) || ["sim", "nao"].includes(normalizar(p))) return;
+    if (!curto(s, 3) || !curto(p, 4) || doisE(s) || doisE(p) || ["sim", "nao"].includes(normalizar(p))) return;
     if (/(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
     lista.push({ s, v, p, tipo, qtd: atual, ks: normalizar(s), kp: normalizar(p) });
   };
@@ -664,7 +672,17 @@ async function perguntaExtra(forcar) {
   const { conceitos, iguais, ditas, deduzidas, aleatorias } = await carregar();
   const filtrar = seletor(conceitos);
   if (s < 0.70) return fazer(sortearTipo(filtrar(ditas, dizer)));
-  if (s < 0.85) return fazer(sortearTipo(filtrar(aleatorias, dizer))); // curiosidade
+  if (s < 0.85) {
+    const conhecidos = conceitos
+      .filter(c => c.respostas.length && !afirmacao(c.termo) && !/^(sim|não|nao)(?!\p{L})|^o que /iu.test(c.termo.trim()))
+      .map(c => ({ termo: c.termo, peso: 1,
+        tipo: [...c.respostas].sort((a, b) => b.quantidade - a.quantidade)[0].tipo_pensamento }));
+    if (conhecidos.length && (!aleatorias.length || Math.random() < 0.5)) {
+      const q = sortearTipo(filtrar(conhecidos, x => x.termo));
+      return perguntar(`${maiuscula(limpo(q.termo))}?`, q.termo);
+    }
+    return fazer(sortearTipo(filtrar(aleatorias, dizer)));
+  } // curiosidade
   if (s < 0.95) {
     const duvida = parecidos(conceitos, iguais);
     if (duvida && Math.random() < 0.5) {
