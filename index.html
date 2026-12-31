@@ -242,11 +242,15 @@ async function montar(texto, c) {
 
 // "X é Y" ensinado por você (aceita frases maiores)
 const doisE = t => /(^|\s)(é|são|sao)(\s|$)/i.test(t) || /^(nem|mas|tipo)(\s|$)|^(ambos|os dois|dois)$/i.test(t);
+const especial = t => /(^|\s)(eu|meu|seu|teu|que)(\s|$)/i.test(t);
+// no termo nada muda; na característica, eu/meu/seu/teu/que passam a valer
+const bloqueado = (a, b) => /(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(a)
+  || /(^|\s)(sim|não|nao|você|voce|vc)(\s|$)/i.test(b);
 function afirmacao(t) {
   const m = limpo(t.trim().replace(/^(sim|não|nao)(?!\p{L})[\s,.!?;:-]*/iu, "")).match(/^(.+?)\s+(é|e)\s+(.+)$/i);
   if (!m) return null;
   const a = enxuto(m[1]), b = enxuto(m[3]);
-  if (!curto(a, 3) || !curto(b, 4) || doisE(a) || doisE(b) || /(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${a} ${b}`)) return null;
+  if (!curto(a, 3) || !curto(b, 4) || doisE(a) || doisE(b) || bloqueado(a, b)) return null;
   return [a, b];
 }
 
@@ -267,7 +271,7 @@ async function perguntarFila(filtrar) {
   if (!doTema.length) return false;
   const [f] = fila.splice(fila.indexOf(sortear(doTema)), 1);
   salvarFila();
-  if (f.duvida)
+  if (f.duvida && !especial(f.b))
     return perguntar(`${maiuscula(f.a)} também é ${f.b}?`, f.a, { confirma: f.b, nega: [f.a, f.b], frase: `${f.a} é ${f.b}` });
   const par = checar(await db.from("parentesco").select("*").eq("a", normalizar(f.a)).eq("b", normalizar(f.b)).maybeSingle());
   const votos = par ? par.sims + par.naos : 0;
@@ -385,7 +389,7 @@ async function status() {
 }
 
 async function processar(texto) {
-  if (!/^(testar_teia|executar_poda_anual)$/i.test(texto.trim()) && !ultima?.poda && await responderPergunta(texto)) return;
+  if (!/^(testar_teia|executar_poda_anual)$/i.test(texto.trim()) && !ultima?.poda && !ultima?.depois && await responderPergunta(texto)) return;
   const u = ultima;
   ultima = null;
   const n = normalizar(texto);
@@ -447,6 +451,9 @@ async function processar(texto) {
     if (!repetido && curto(par[0], 3) && curto(par[1], 4)) await parentesco(par, false);
   }
   const dito = afirmacao(texto);
+  const ensinada = dito ? dito[1] : enxuto(texto);
+  if (especial(ensinada) && !u?.especial && !u?.depois && !/^\s*(não|nao)|claro que n/i.test(texto))
+    checar(await db.rpc("zerar_expressao", { p_b: normalizar(ensinada) }));
   if (dito) {
     enfileirar(...dito);
     if (!u?.pergunta && !u?.nega && /^\s*sim(?!\p{L})/iu.test(texto)) {
@@ -483,6 +490,10 @@ async function processar(texto) {
   if (u?.passivo) checar(await db.rpc("aprender_passivo", args(u.termo, texto)));
   else if (u) await gravar(u.termo, texto);
 
+  if (u?.depois) {
+    falar(sortear(VOCABULARIO.aprendeu));
+    return fazer(u.depois, true);
+  }
   if (u?.pergunta) {
     falar(sortear(VOCABULARIO.aprendeu));
     return perguntaExtra();
@@ -572,13 +583,13 @@ function fatos(conceitos) {
   const novo = (s, v, p, tipo) => {
     s = enxuto(s); p = enxuto(p);
     if (!curto(s, 3) || !curto(p, 4) || doisE(s) || doisE(p) || ["sim", "nao"].includes(normalizar(p))) return;
-    if (/(^|\s)(sim|não|nao|que|eu|você|voce|vc|meu|seu)(\s|$)/i.test(`${s} ${p}`)) return;
+    if (bloqueado(s, p)) return;
     lista.push({ s, v, p, tipo, qtd: atual, ks: normalizar(s), kp: normalizar(p) });
   };
   const partes = (s, p, tipo) => {
     s = enxuto(s);
     const todas = enxuto(p).split(/[\s,]+/);
-    if (todas.length < 2 || todas.length > 8 || todas.some(w => /^(é|não|nao|que)$/i.test(w))) return;
+    if (especial(p) || todas.length < 2 || todas.length > 8 || todas.some(w => /^(é|não|nao|que)$/i.test(w))) return;
     for (const w of todas) {
       if (w.length < 3 || /^(uma|com|para|muito|muita|bem|mais|dos|das|tambem|também|nem|mas|tipo|são|sao)$/i.test(w)) continue;
       const antes = lista.length;
@@ -629,7 +640,7 @@ function perguntas(lista, iguais) {
     por(ditas, x.s, x.v, x.p, x.tipo);
     for (const y of porSC.get(chave(x.kp)) || []) por(deduzidas, x.s, y.v, y.p, y.tipo);
     for (const y of porS.get(x.ks))
-      if (x.v === "é" && y.v === "é" && !x.parte && !y.parte && !x.kp.includes(y.kp) && !y.kp.includes(x.kp))
+      if (x.v === "é" && y.v === "é" && !especial(x.p) && !x.parte && !y.parte && !x.kp.includes(y.kp) && !y.kp.includes(x.kp))
         por(deduzidas, x.p, "é", y.p, y.tipo);
     for (const y of porP.get(chave(x.kp))) {
       if (x.ks === y.ks) continue;
@@ -638,7 +649,7 @@ function perguntas(lista, iguais) {
     }
   }
   for (const f of lista) {
-    if (f.v !== "é") continue;
+    if (f.v !== "é" || especial(f.p)) continue;
     const id = f.kp + ">" + f.ks, nova = !deduzidas.has(id);
     por(deduzidas, f.p, "é", f.s, f.tipo);
     if (nova && deduzidas.has(id)) deduzidas.get(id).inversa = true;
@@ -649,6 +660,8 @@ function perguntas(lista, iguais) {
       const id = x.ks + ">" + y.ks;
       if (!ditas.has(id) && !deduzidas.has(id)) por(aleatorias, x.s, "é", y.s, x.tipo);
     }
+  for (const e of new Map(lista.filter(f => especial(f.p)).map(f => [f.kp, f])).values())
+    for (const x of sujeitos) por(aleatorias, x.s, "é", e.p, e.tipo);
   return { ditas: [...ditas.values()], deduzidas: [...deduzidas.values()], aleatorias: [...aleatorias.values()] };
 }
 
@@ -686,7 +699,7 @@ function calcular(conceitos, iguais) {
 }
 
 function pensar(conceitos, iguais) {
-  const codigo = `const limpo = ${limpo}; const enxuto = ${enxuto}; const curto = ${curto}; const doisE = ${doisE};
+  const codigo = `const limpo = ${limpo}; const enxuto = ${enxuto}; const curto = ${curto}; const doisE = ${doisE}; const especial = ${especial}; const bloqueado = ${bloqueado};
     ${normalizar} ${agrupar} ${fatos} ${perguntas} ${amostra} ${calcular}
     onmessage = e => postMessage(calcular(...e.data));`;
   return new Promise((ok, erro) => {
@@ -698,7 +711,7 @@ function pensar(conceitos, iguais) {
 }
 
 const parentesco = async ([a, b], sim) =>
-  checar(await db.rpc("marcar_parentesco", { p_a: normalizar(a), p_b: normalizar(b), p_sim: sim }));
+  checar(await db.rpc(especial(b) ? "marcar_especial" : "marcar_parentesco", { p_a: normalizar(a), p_b: normalizar(b), p_sim: sim }));
 
 const usos = new Map(); // zera ao fechar o site
 const chaveUso = q => q.s ? `${q.s}>${q.p}` : q.a ? `${q.a}>${q.c}` : q.termo;
@@ -716,12 +729,13 @@ function sortearTipo(lista) {
   return escolhido;
 }
 
-function fazer(q) {
+function fazer(q, passo2) {
   if (!q) return;
-  const frase = [q.s, q.v, q.p.toLowerCase()].filter(Boolean).join(" ");
+  if (especial(q.p) && !passo2) return perguntar(`O que é ${q.p}?`, q.p, { depois: q });
+  const frase = [q.s, q.v, q.junto ? q.p : q.p.toLowerCase()].filter(Boolean).join(" ");
   const c = q.inversa ? null : q.confianca;
-  const fim = c >= 0.8 ? "." : c >= 0.4 ? ", não é?" : "?";
-  perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { confirma: q.v ? q.p : "sim", nega: [q.s, q.p], frase: maiuscula(frase) });
+  const fim = passo2 ? ", sim ou não?" : c >= 0.8 ? "." : c >= 0.4 ? ", não é?" : "?";
+  perguntar(maiuscula(frase) + fim, q.v ? q.s : frase, { especial: passo2, confirma: q.v ? (q.orig || q.p) : "sim", nega: [q.s, q.p], frase: maiuscula(frase) });
 }
 
 async function carregar() {
@@ -729,6 +743,12 @@ async function carregar() {
   const iguais = await tudo("iguais", "*", ["a", "b"]);
   const pontos = await tudo("parentesco", "*", ["a", "b"]);
   const q = await pensar(conceitos.map(c => ({ ...c, respostas: juntar(c.respostas, iguais) })), iguais);
+  for (const c of conceitos)
+    for (const r of c.respostas) {
+      const m = r.texto.match(/^é\s+(.+)$/i), t = limpo(c.termo);
+      if (!m || !/(^|\s)é(\s|$)/i.test(t) || /^o que /i.test(t)) continue;
+      q.ditas.push({ s: t, v: "é", p: limpo(r.texto), orig: r.texto, junto: true, tipo: r.tipo_pensamento });
+    }
   for (const x of [...q.ditas, ...q.deduzidas, ...q.aleatorias]) {
     const par = pontos.find(p => p.a === normalizar(x.s) && p.b === normalizar(x.p));
     x.peso = par ? Number(par.pontos) : 1;
@@ -736,6 +756,17 @@ async function carregar() {
     x.confianca = votos ? par.sims / votos : null; // sem votos: continua pergunta
     if (votos) x.tipo = x.confianca >= 0.8 ? "matematico" : x.confianca >= 0.4 ? "humano" : "filosofico";
   }
+  const soma = {};
+  for (const p of pontos) if (!p.a.startsWith("comum:")) {
+    const t = soma[p.b] ||= { s: 0, n: 0 };
+    t.s += p.sims; t.n += p.sims + p.naos;
+  }
+  const livre = x => {
+    const t = soma[normalizar(x.p)];
+    if (!especial(x.p) || !t || t.n < 20 || t.s >= 0.2 * t.n) return true;
+    return pontos.some(p => p.a === normalizar(x.s) && p.b === normalizar(x.p) && p.sims > 0);
+  };
+  for (const k of ["ditas", "deduzidas", "aleatorias"]) q[k] = q[k].filter(livre);
   return { conceitos, iguais, ...q };
 }
 
