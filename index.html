@@ -66,6 +66,18 @@
             cursor: pointer;
             font-weight: bold;
         }
+        .rosto { display: inline-block; position: relative; width: 24px; height: 22px; margin-right: 8px; vertical-align: middle; }
+        .rosto i { position: absolute; display: block; }
+        .olho { top: 4px; left: 5px; width: 5px; height: 5px; border-radius: 50%; background: #cc0000; animation: pisca 4s infinite; }
+        .olho + .olho { left: 14px; }
+        .boca { left: 5px; top: 12px; width: 14px; height: 5px; border: 2px solid #cc0000; border-top: 0; border-radius: 0 0 50% 50% / 0 0 100% 100%; transition: all .3s; }
+        .pensa .boca { left: 7px; top: 14px; width: 11px; height: 2px; border-radius: 2px; transform: rotate(-20deg); }
+        .sorri .boca { left: 3px; width: 18px; height: 7px; }
+        .ponto { display: inline-block; width: 8px; height: 8px; margin: 0 2px; border-radius: 50%; background: #cc0000; animation: ponto 1s infinite; }
+        .ponto:nth-of-type(2) { animation-delay: .2s; }
+        .ponto:nth-of-type(3) { animation-delay: .4s; }
+        @keyframes pisca { 0%, 93%, 100% { transform: scaleY(1); } 96% { transform: scaleY(.15); } }
+        @keyframes ponto { 0%, 60%, 100% { opacity: .2; } 30% { opacity: 1; } }
     </style>
 </head>
 <body>
@@ -162,7 +174,33 @@ const ultimaPalavra = t => normalizar(t.trim().split(/\s+/).pop());
 const limpo = t => t.replace(/[?!.,\s]+$/, ""); // tira pontuação final
 let ultima = null; // última fala do Ômega7 que espera resposta
 
+// Uma só carinha, sempre na última fala dele
+const rosto = document.createElement("span");
+rosto.className = "rosto";
+rosto.innerHTML = '<i class="olho"></i><i class="olho"></i><i class="boca"></i>';
+chat.querySelector(".ba")?.prepend(rosto);
+let balao = null, sorriso;
+
+function mostrarPontos() {
+  if (balao) return;
+  balao = document.createElement("div");
+  balao.className = "msg ba";
+  balao.innerHTML = '<span class="ponto"></span><span class="ponto"></span><span class="ponto"></span>';
+  rosto.className = "rosto pensa";
+  balao.prepend(rosto);
+  chat.appendChild(balao);
+  chat.scrollTop = chat.scrollHeight;
+}
+function esconderPontos() {
+  if (!balao) return;
+  balao.remove();
+  balao = null;
+  rosto.className = "rosto";
+  [...chat.querySelectorAll(".ba")].pop()?.prepend(rosto);
+}
+
 function falar(texto, classe = "ba", negrito) {
+  if (classe === "ba") esconderPontos();
   const d = document.createElement("div");
   d.className = "msg " + classe;
   d.textContent = texto;
@@ -172,6 +210,12 @@ function falar(texto, classe = "ba", negrito) {
     d.append(" ", b);
   }
   d.style.whiteSpace = "pre-line";
+  if (classe === "ba") {
+    d.prepend(rosto);
+    rosto.className = "rosto sorri";
+    clearTimeout(sorriso);
+    sorriso = setTimeout(() => { if (!balao) rosto.className = "rosto"; }, 900);
+  }
   chat.appendChild(d);
   chat.scrollTop = chat.scrollHeight;
 }
@@ -267,6 +311,7 @@ function enfileirar(a, b, duvida = false) {
   salvarFila();
 }
 async function perguntarFila(filtrar) {
+  const vez = rodada;
   const doTema = assunto.size ? filtrar.tema(fila, f => `${f.a} ${f.b}`) : fila;
   if (!doTema.length) return false;
   const [f] = fila.splice(fila.indexOf(sortear(doTema)), 1);
@@ -274,6 +319,7 @@ async function perguntarFila(filtrar) {
   if (f.duvida && !especial(f.b))
     return perguntar(`${maiuscula(f.a)} também é ${f.b}?`, f.a, { confirma: f.b, nega: [f.a, f.b], frase: `${f.a} é ${f.b}` });
   const par = checar(await db.from("parentesco").select("*").eq("a", normalizar(f.a)).eq("b", normalizar(f.b)).maybeSingle());
+  if (vez !== rodada) { fila.push(f); salvarFila(); return; }
   const votos = par ? par.sims + par.naos : 0;
   return fazer({ s: f.a, v: "é", p: f.b, confianca: votos ? par.sims / votos : null });
 }
@@ -771,7 +817,9 @@ async function carregar() {
 }
 
 async function perguntarComum(comuns, filtrar = l => l) {
+  const vez = rodada;
   const pontos = await tudo("parentesco", "*", ["a", "b"]);
+  if (vez !== rodada) return true;
   const lista = comuns.map(q => {
     const par = pontos.find(p => p.a === "comum:" + q.ka && p.b === q.kc);
     const votos = par ? par.sims + par.naos : 0;
@@ -816,6 +864,7 @@ const dizer = q => `${q.s} ${q.p}`;
 async function perguntaExtra(forcar) {
   const s = forcar ? 0.55 + Math.random() * 0.45 : Math.random();
   if (s < 0.55) return;
+  mostrarPontos();
   const minha = rodada;
   pensando = true;
   const tudoPronto = await carregar();
@@ -852,19 +901,30 @@ async function perguntaExtra(forcar) {
   perguntar(`O que é “${limpo(c.termo)}”?`, c.termo, { passivo: true });
 }
 
-let ocupado = false, relogio, rodada = 0, pensando = false;
+let ocioso = false, ocupado = false, relogio, rodada = 0, pensando = false;
 function esperar() {
   clearTimeout(relogio);
   relogio = setTimeout(async () => {
     // nunca duas perguntas seguidas, nem por cima do que está sendo digitado
     if (ocupado || ultima?.pergunta || ultima?.espera || ultima?.poda || userInput.value.trim() || document.hidden) return;
     ocupado = true;
+    ocioso = true;
+    const vez = rodada;
     try { await perguntaExtra(true); }
     catch (e) { falar("Erro no banco de dados: " + e.message); }
-    ocupado = false;
+    if (vez !== rodada) return; // cancelada
+    ocioso = ocupado = false;
+    esconderPontos();
   }, 30000);
 }
-userInput.addEventListener("input", () => { if (relogio) esperar(); });
+userInput.addEventListener("input", () => {
+  if (ocioso) {
+    rodada++;
+    ocioso = ocupado = pensando = false;
+    esconderPontos();
+  }
+  if (relogio) esperar();
+});
 async function enviar() {
   const texto = userInput.value.trim();
   if (!texto || (ocupado && !pensando)) return;
@@ -872,12 +932,17 @@ async function enviar() {
   pensando = false;
   ocupado = true;
   userInput.value = "";
+  ocioso = false;
+  esconderPontos();
   falar(texto, "user");
   const novas = palavras(texto.replace(/^(sim|não|nao)(?!\p{L})/iu, ""));
   if (novas.length && !/^(testar_|executar_|atualizar_)/i.test(texto)) { anterior = assunto; assunto = new Set(novas); }
+  mostrarPontos();
+  await new Promise(r => setTimeout(r, 1000));
   try { await processar(texto); }
   catch (e) { falar("Erro no banco de dados: " + e.message); }
   if (minhaVez !== rodada) return;
+  esconderPontos();
   ocupado = false;
   esperar();
 }
